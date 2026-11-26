@@ -119,7 +119,7 @@ def test_training_samples_take_the_weather_of_the_nearest_point(terrain, tmp_pat
         WeatherPoint(float(track.lon[east]), float(track.lat[east]), Weather(**HIGH), "east"),
     ]
     stack = ft.static_stack(terrain)
-    col = ft.FEATURE_NAMES.index("ceiling_above_ground_km")
+    col = ft.DEFAULT_FEATURES.index("ceiling_above_ground_km")
     one = samples_from_track(track, terrain, stack, DatasetConfig(), np.random.default_rng(0), weather=Weather(**HIGH))
     two = samples_from_track(track, terrain, stack, DatasetConfig(), np.random.default_rng(0), weather=points)
     assert one[0].shape == two[0].shape and np.array_equal(one[1], two[1])

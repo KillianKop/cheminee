@@ -142,7 +142,7 @@ validation flights) measures the part that matters to the planner.
 
 ### 4.3 Input features (`lift/features.py`)
 
-21 features per sample, computed the same way for training and inference:
+Up to 29 features per sample, computed the same way for training and inference. The 21 first ones:
 
 | Group | Features |
 |---|---|
@@ -152,9 +152,49 @@ validation flights) measures the part that matters to the planner.
 | Weather (4) | lost radiation $1 - r$, instability $\sigma$, ceiling height above the ground, snow-covered ground (0/1) |
 | Calendar (4) | sine and cosine of the day of year; sine and cosine of the solar hour |
 
+A checkpoint lists the features it was trained on, and only those are computed for it: networks trained on the
+21 first features keep working, with the same inputs.
+
+#### Terrain features with a published definition
+
+Each one is a standard land-surface parameter of geomorphometry or of radiation modelling, with its formula
+from the reference. `tests/test_terrain_features.py` checks them against analytical solutions (paraboloids,
+cone, wall, horizontal plain). Whether each one helps to place thermals is not taken from the literature: it
+is measured on held-out flights (section 4.5).
+
+| Feature | Definition | Reference | Why it may matter for thermals |
+|---|---|---|---|
+| `tpi_300m_radius`, `tpi_2000m_radius` | $z - \bar z_{disc(r)}$, mean over a disc of radius 300 m and 2 km, in units of 100 m | Weiss (2001); multi-scale use: De Reu et al. (2013) | spurs and ridges at the scale of a face and of a valley: the slope flows converge on them (Whiteman 2000) |
+| `profile_curvature_km` | $k_v = -\dfrac{p^2 r + 2pqs + q^2 t}{(p^2+q^2)(1+p^2+q^2)^{3/2}}$, 1/km | Shary (1995), Florinsky (1998); derivatives of Zevenbergen & Thorne (1987) | convex breaks of slope, where the up-slope flow separates from the ground |
+| `plan_curvature_km` | $k_h = -\dfrac{q^2 r - 2pqs + p^2 t}{(p^2+q^2)(1+p^2+q^2)^{1/2}}$, 1/km | same | spurs (convex contours) gather the up-slope flow, gullies spread it |
+| `sky_view_factor` | $1 - \frac{1}{N}\sum_i \sin \max(\gamma_i, 0)$ over $N = 16$ azimuths | Zakšek, Oštir & Kokalj (2011) | gorges and the foot of cliffs see less sky: less diffuse light, slower heating |
+| `sunlit_now` | 1 if the sun elevation exceeds the horizon angle $\gamma$ in the azimuth of the sun | Dozier & Frew (1990) | cast shadows: a shaded slope does not heat |
+| `insolation_since_sunrise_h` | $\int_{sunrise}^{t} \max(\mathbf{n}\cdot\mathbf{s}, 0)\,\mathbb{1}_{lit}\,d\tau$ (h), steps of 15 min | geometric part of Kumar, Skidmore & Knowles (1997) | the ground stores the heat received since the morning |
+| `wind_shelter_rad` | $S_x$ = horizon angle in the direction the synoptic wind comes from (0 below 0.5 m/s) | Winstral, Elder & Davis (2002) | lee of a ridge: sheltered, often turbulent air |
+
+Measured on the 177 validation flights (networks trained on the same samples, only the inputs differ; thermal
+rank, 95 % interval of the paired difference with the 21 first features, bootstrap over the flights):
+
+| Inputs | Thermal rank | Top 10 % | Difference |
+|---|---|---|---|
+| 21 first features | 0.850 | 61.6 % | reference |
+| + 4 landform features (TPI 300 m and 2 km, curvatures) | 0.863 | 63.9 % | +0.013 [+0.009, +0.017] |
+| + 4 horizon features (sky view, shadows, insolation since sunrise, wind shelter) | 0.852 | 61.9 % | +0.002 [-0.001, +0.004] |
+| all 29 | 0.863 | 62.7 % | +0.013 [+0.009, +0.016] |
+
+A new network takes the 21 first features and the 4 landform ones (`DEFAULT_FEATURES`, `--features default`).
+The horizon features did not help significantly and cost 16 more terrain layers: they stay available
+(`--features all`, or names separated by commas). These numbers were used to choose the inputs, so they are a
+little optimistic; the test flights (section 4.5) give the unbiased score of the chosen network.
+
+$p = \partial z/\partial x$, $q = \partial z/\partial y$, $r, s, t$ the second derivatives (central
+differences, after a gaussian smoothing of $\sigma$ = 90 m: curvatures amplify DEM noise, Florinsky 1998).
+Horizon angles $\gamma_i = \max_d \arctan(\Delta z / d)$ are searched up to 3 km along 16 rays, sampled every
+cell up to 10 cells, then at distances growing by 6 %; beyond the edge of the DEM the terrain is ignored.
+
 ### 4.4 Network and training (`training/train.py`)
 
-Multilayer perceptron 21 → 64 → 64 → 32 → 1, SiLU activations, sigmoid output (7,681 parameters). Standardised
+Multilayer perceptron (25 inputs by default) → 64 → 64 → 32 → 1, SiLU activations, sigmoid output. Standardised
 inputs, weighted binary cross-entropy with continuous targets, AdamW, early stopping. 15 % of the **flights**
 (not of the points) are held out for validation.
 
@@ -162,7 +202,10 @@ inputs, weighted binary cross-entropy with continuous targets, AdamW, early stop
 
 `cheminee evaluate` rebuilds the samples of the flights held out by `train` (same order, same split) and asks
 each lift model for its field, as the planner sees it, on a window of the DEM around each 10 km tile of the
-flight (3 km margin), every half hour, under the weather of the nearest weather point. The background
+flight (3 km margin, the radius of the ranking disc), every half hour, under the weather of the nearest weather
+point. The terrain layers of the networks are computed once over the whole DEM, as for training, and every
+window reads its cells from them (`data/cache/`, kept for the next evaluations of the same DEM): they are
+exact up to the edge of a window. The background
 pseudo-absences are left out: only the thermal and low glide samples, which are measurements, are scored.
 
 - Agreement with the measured lift: Pearson r, weighted mean absolute error, weighted binary cross-entropy (the
@@ -171,6 +214,32 @@ pseudo-absences are left out: only the thermal and low glide samples, which are 
 - Ranking: for each thermal, the percentile of the model's lift at its entry point among the cells within
   3 km at that time. 0.5 is chance; a planner chooses its nodes among the best spots, so the share of thermals
   in the top 10 % of the ground around also counts (chance: 10 %).
+- Confidence intervals (95 %): the flights are resampled 1000 times (bootstrap). The thermals of one flight
+  share a day and a pilot, so the flight is the unit that is resampled, not the thermal. The difference of
+  thermal rank with a reference model (`--reference`, the analytical model by default) is paired: both models
+  are scored on the same resampled flights. A difference whose interval does not contain 0 is reported as
+  significant.
+
+#### References
+
+- De Reu, J. et al. (2013). Application of the topographic position index to heterogeneous landscapes.
+  *Geomorphology* 186, 39-49.
+- Dozier, J. & Frew, J. (1990). Rapid calculation of terrain parameters for radiation modeling from digital
+  elevation data. *IEEE Transactions on Geoscience and Remote Sensing* 28(5), 963-969.
+- Florinsky, I. V. (1998). Accuracy of local topographic variables derived from digital elevation models.
+  *International Journal of Geographical Information Science* 12(1), 47-61.
+- Kumar, L., Skidmore, A. K. & Knowles, E. (1997). Modelling topographic variation in solar radiation in a GIS
+  environment. *International Journal of Geographical Information Science* 11(5), 475-497.
+- Shary, P. A. (1995). Land surface in gravity points classification by a complete system of curvatures.
+  *Mathematical Geology* 27(3), 373-390.
+- Weiss, A. (2001). Topographic position and landforms analysis. Poster, ESRI User Conference, San Diego.
+- Whiteman, C. D. (2000). *Mountain Meteorology: Fundamentals and Applications*. Oxford University Press.
+- Winstral, A., Elder, K. & Davis, R. E. (2002). Spatial snow modeling of wind-redistributed snow using
+  terrain-based parameters. *Journal of Hydrometeorology* 3(5), 524-538.
+- Zakšek, K., Oštir, K. & Kokalj, Ž. (2011). Sky-view factor as a relief visualization technique.
+  *Remote Sensing* 3(2), 398-415.
+- Zevenbergen, L. W. & Thorne, C. R. (1987). Quantitative analysis of land surface topography. *Earth Surface
+  Processes and Landforms* 12(1), 47-56.
 
 ## 5. Planner (`planning/planner.py`)
 

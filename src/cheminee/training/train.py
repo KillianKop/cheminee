@@ -59,7 +59,7 @@ def train(
     tr, va = split_by_flight(ds, cfg.val_fraction, cfg.seed)
     X, y, w = (torch.from_numpy(a) for a in (ds.X, ds.y, ds.w))
 
-    model = ThermalNet(ds.X.shape[1], cfg.hidden)
+    model = ThermalNet(ds.X.shape[1], cfg.hidden, ds.feature_names)
     model.mean.copy_(X[tr].mean(dim=0))
     model.std.copy_(X[tr].std(dim=0).clamp_min(1e-6))
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -139,7 +139,7 @@ def train(
             "val_thermal_auc": history["val_thermal_auc"],
             **(extra_meta or {}),
         }
-        save_checkpoint(out_path, model, cfg.hidden, meta)
+        save_checkpoint(out_path, model, cfg.hidden, meta, ds.feature_names)
         print(f"[train] checkpoint saved to {out_path}")
     return model, history
 

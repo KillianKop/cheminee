@@ -15,8 +15,14 @@ from . import features as ft
 class ThermalNet(nn.Module):
     """MLP: standardised features -> lift index in [0, 1] (sigmoid output)."""
 
-    def __init__(self, n_features: int, hidden: tuple[int, ...] = (64, 64, 32)):
+    def __init__(self, n_features: int, hidden: tuple[int, ...] = (64, 64, 32), feature_names=None):
         super().__init__()
+        if feature_names is None:  # every feature, the default ones, or the 21 features of the first networks
+            known = {len(names): names for names in (ft.FEATURE_NAMES, ft.DEFAULT_FEATURES, ft.BASE_FEATURES)}
+            feature_names = known.get(n_features)
+        if feature_names is None or len(feature_names) != n_features:
+            raise ValueError(f"ThermalNet: give the {n_features} feature names of its inputs")
+        self.feature_names = ft.check_names(feature_names)
         layers, n_in = [], n_features
         for n_out in hidden:
             layers += [nn.Linear(n_in, n_out), nn.SiLU()]
@@ -31,12 +37,12 @@ class ThermalNet(nn.Module):
         return self.body((x - self.mean) / self.std).squeeze(-1)
 
 
-def save_checkpoint(path: str, model: ThermalNet, hidden: tuple[int, ...], meta: dict) -> None:
+def save_checkpoint(path: str, model: ThermalNet, hidden: tuple[int, ...], meta: dict, feature_names=None) -> None:
     torch.save(
         {
             "state_dict": model.state_dict(),
             "hidden": list(hidden),
-            "feature_names": list(ft.FEATURE_NAMES),
+            "feature_names": list(feature_names or model.feature_names),
             "meta": meta,
         },
         path,
@@ -44,10 +50,14 @@ def save_checkpoint(path: str, model: ThermalNet, hidden: tuple[int, ...], meta:
 
 
 def load_checkpoint(path: str) -> tuple[ThermalNet, dict]:
+    """The network and the meta of a checkpoint; `model.feature_names` are its inputs, in order. A checkpoint
+    trained on features that are still computed (older networks included) loads; unknown names are refused."""
     ckpt = torch.load(path, map_location="cpu", weights_only=True)
-    if ckpt["feature_names"] != list(ft.FEATURE_NAMES):
-        raise ValueError(f"Checkpoint {path} was trained with another feature set: {ckpt['feature_names']}")
-    model = ThermalNet(len(ft.FEATURE_NAMES), tuple(ckpt["hidden"]))
+    try:
+        names = ft.check_names(ckpt["feature_names"])
+    except ValueError as exc:
+        raise ValueError(f"Checkpoint {path} was trained with another feature set: {exc}") from None
+    model = ThermalNet(len(names), tuple(ckpt["hidden"]), names)
     model.load_state_dict(ckpt["state_dict"])
     return model.eval(), ckpt["meta"]
 
@@ -57,9 +67,12 @@ class NeuralLift:
 
     name = "neural"
 
-    def __init__(self, terrain: Terrain, params: Params, model: ThermalNet, smooth_m: float = 150.0):
+    def __init__(self, terrain: Terrain, params: Params, model: ThermalNet, smooth_m: float = 150.0, static=None):
         self.t, self.p, self.model = terrain, params, model
-        self.static = ft.static_stack(terrain).reshape(len(ft.STATIC_NAMES), -1).T  # (n_cells, n_static)
+        self.names = model.feature_names
+        if static is None:  # (n_cells, n_layers): terrain layers of the features of this network
+            static = ft.static_stack(terrain, self.names).reshape(len(ft.static_layers(self.names)), -1).T
+        self.static = static
         self.sigma = smooth_m / terrain.dy
 
     @classmethod
@@ -78,7 +91,9 @@ class NeuralLift:
         if mask is not None:
             reach = int(4.0 * self.sigma + 0.5)  # radius of gaussian_filter (truncate = 4)
             cells = np.flatnonzero(ndimage.maximum_filter(mask, size=2 * reach + 1))
-        x = ft.assemble(self.static[cells], p.day_of_year, p.to_utc(hour_local), t.lat_mid, t.lon_mid, p.weather)
+        x = ft.assemble(
+            self.static[cells], p.day_of_year, p.to_utc(hour_local), t.lat_mid, t.lon_mid, p.weather, self.names
+        )
         out = torch.cat([torch.sigmoid(self.model(chunk)) for chunk in torch.from_numpy(x).split(8192)])
         lift = np.zeros(t.ny * t.nx, dtype=np.float32)
         lift[cells] = out.numpy()
@@ -87,14 +102,53 @@ class NeuralLift:
 
 class NeuralFactory:
     """Lift factory `(terrain, params) -> NeuralLift` from a checkpoint path, picklable (parallel workers); the
-    checkpoint is loaded once per process."""
+    checkpoint is loaded once per process, and the terrain layers of the last DEM window are kept (the
+    evaluation asks for several weathers on the same window)."""
 
     _nets: dict = {}
+    _static: dict = {}
+    _shared: dict = {}  # path of a shared stack -> memory map
 
     def __init__(self, path: str):
         self.path = path
+        self.shared = None  # (stack path, layer names, lon0, lat0, cell_deg, ny) of the whole DEM
 
-    def __call__(self, terrain: Terrain, params: Params) -> NeuralLift:
+    @property
+    def feature_names(self) -> tuple[str, ...]:
+        return self._net().feature_names
+
+    def _net(self) -> ThermalNet:
         if self.path not in self._nets:
             self._nets[self.path] = load_checkpoint(self.path)[0]
-        return NeuralLift(terrain, params, self._nets[self.path])
+        return self._nets[self.path]
+
+    def share_static(self, stack_path: str, layers: tuple[str, ...], terrain: Terrain) -> None:
+        """Read the terrain layers of the DEM windows from the stack of the whole DEM (`ft.write_static`)
+        instead of computing them on each window: faster, and exact up to the edge of a window."""
+        self.shared = (stack_path, tuple(layers), terrain.lon0, terrain.lat0, terrain.cell_deg, terrain.ny)
+
+    def _shared_static(self, terrain: Terrain, names) -> np.ndarray:
+        stack_path, layers, lon0, lat0, cell, ny = self.shared
+        if stack_path not in self._shared:
+            self._shared[stack_path] = np.load(stack_path, mmap_mode="r")
+        if not np.isclose(terrain.cell_deg, cell, rtol=1e-9, atol=0.0):
+            raise ValueError("share_static: the window has another cell size than the shared DEM")
+        c0 = int(round((terrain.lon0 - lon0) / cell))
+        r0 = ny - int(round((terrain.lat0 - lat0) / cell)) - terrain.ny
+        idx = [layers.index(name) for name in ft.static_layers(names)]
+        block = self._shared[stack_path][idx, r0 : r0 + terrain.ny, c0 : c0 + terrain.nx]
+        if block.shape[1:] != terrain.z.shape:
+            raise ValueError("share_static: the window is not inside the shared DEM")
+        return np.ascontiguousarray(block.reshape(len(idx), -1).T)
+
+    def __call__(self, terrain: Terrain, params: Params) -> NeuralLift:
+        net = self._net()
+        key = (terrain.lon0, terrain.lat0, terrain.cell_deg, terrain.z.shape, net.feature_names, self.shared)
+        if key not in self._static:
+            while len(self._static) >= 4:  # a few windows x feature sets (shared by the networks of the process)
+                self._static.pop(next(iter(self._static)))
+            if self.shared is not None:
+                self._static[key] = self._shared_static(terrain, net.feature_names)
+            else:
+                self._static[key] = NeuralLift(terrain, params, net).static
+        return NeuralLift(terrain, params, net, static=self._static[key])

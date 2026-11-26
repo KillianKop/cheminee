@@ -16,12 +16,13 @@ import os
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from ..config import Params
 from ..domain import Terrain
+from ..lift.features import TERRAIN_REACH_M
 from .dataset import BACKGROUND, THERMAL, DatasetConfig, iter_flights, nearest_weather
 
 
@@ -30,11 +31,15 @@ class EvalConfig:
     val_fraction: float = 0.15  # same split as training (TrainConfig)
     seed: int = 0
     tile_m: float = 10000.0  # the samples of a flight are evaluated tile by tile (bounded windows of the DEM)
-    margin_m: float = 3000.0  # around a tile: room for the terrain filters and the ranking disc
+    # around a tile: room for the ranking disc and the terrain the features of its cells look at (horizon)
+    # None: radius_m, plus lift.features.TERRAIN_REACH_M when the terrain layers are not shared (`cache_dir`)
+    margin_m: float | None = None
     radius_m: float = 3000.0  # ranking of a thermal among the ground within this distance
     top_fraction: float = 0.1
     bin_h: float = 0.5  # fields are computed every half hour
     max_flights: int | None = None  # evaluate only the first validation flights (quicker)
+    n_boot: int = 1000  # bootstrap resamples of the flights for the confidence intervals
+    reference: str = "heuristic"  # model the others are compared with (paired differences)
 
 
 def crop(terrain: Terrain, x0: float, y0: float, x1: float, y1: float) -> Terrain:
@@ -86,7 +91,8 @@ def _tile_boxes(terrain: Terrain, fs, cfg: EvalConfig):
     """(tile x, tile y, indices of the measured samples in it, window box x0, y0, x1, y1 in metres) of a flight."""
     keep = np.flatnonzero(fs.kind != BACKGROUND)
     tx, ty = np.floor(fs.x[keep] / cfg.tile_m), np.floor(fs.y[keep] / cfg.tile_m)
-    m, size = cfg.margin_m, cfg.tile_m
+    m = cfg.margin_m if cfg.margin_m is not None else cfg.radius_m + TERRAIN_REACH_M
+    size = cfg.tile_m  # evaluate() sets margin_m
     for a, b in sorted(set(zip(tx.tolist(), ty.tolist()))):
         idx = np.flatnonzero((tx == a) & (ty == b))
         yield idx, (a * size - m, b * size - m, (a + 1) * size + m, (b + 1) * size + m)
@@ -176,17 +182,23 @@ def evaluate(
     workers: int = 1,
     validation: list | None = None,
     prepare: Callable[[list], None] | None = None,
+    cache_dir: str | None = None,
 ) -> dict:
     """Scores of each model `name -> factory(terrain, params) -> LiftModel` on the validation flights.
 
     With `workers` > 1 the flights are scored in parallel processes; the factories must then be picklable
     (a class such as `HeuristicLift`, or `lift.neural.NeuralFactory`). `validation`: the validation flight
     indices recorded by `train` (only those flights are read); otherwise the split is rebuilt. `prepare`: called
-    once with the `windows` of the evaluation before any model is asked for a field (downloads, caches)."""
+    once with the `windows` of the evaluation before any model is asked for a field (downloads, caches).
+    `cache_dir`: the terrain layers of the networks are computed once over the whole DEM, kept there in a .npy
+    file (reused by the next evaluations of the same DEM) and read by every worker (`share_static`)."""
     from .train import validation_flights
 
     cfg, data_cfg = cfg or EvalConfig(), data_cfg or DatasetConfig()
     t0 = time.perf_counter()
+    shared = _share_static(terrain, models, cache_dir) if cache_dir else False
+    if cfg.margin_m is None:  # shared layers are exact up to the window edge: the ranking disc is enough
+        cfg = replace(cfg, margin_m=cfg.radius_m + (0.0 if shared else TERRAIN_REACH_M))
     if validation is not None:  # recorded by train: read the validation flights only
         val = set(int(k) for k in validation)
         chosen = list(iter_flights(terrain, igc_paths, data_cfg, only=val))[: cfg.max_flights]
@@ -204,7 +216,7 @@ def evaluate(
         prepare(windows(terrain, chosen, cfg))
     tasks = (_flight_task(terrain, track, fs, cfg) for _, _, track, fs in chosen)
     pred = {name: [] for name in models}
-    ranks = {name: [] for name in models}
+    ranks = {name: [] for name in models}  # one array per flight, the same thermals in the same order per model
     targets, weights = [], []
     n_fields = n_done = 0
 
@@ -213,7 +225,7 @@ def evaluate(
         out, rk, nf = result
         for name in models:
             pred[name].append(out[name])
-            ranks[name] += rk[name]
+            ranks[name].append(np.asarray(rk[name], dtype=float))
         targets.append(task["target"])
         weights.append(task["weight"])
         n_fields += nf
@@ -243,11 +255,71 @@ def evaluate(
     for name in models:
         p = np.concatenate(pred[name])
         ok = np.isfinite(p)
-        scores[name] = _scores(p[ok], y[ok], w[ok], np.array(ranks[name]), cfg.top_fraction)
+        scores[name] = _scores(p[ok], y[ok], w[ok], np.concatenate(ranks[name]), cfg.top_fraction)
+    _bootstrap(scores, ranks, cfg)
     const = np.full(len(y), float(np.average(y, weights=w)))
     scores["constant (mean target)"] = _scores(const, y, w, np.full(1, 0.5), cfg.top_fraction)
     scores["constant (mean target)"].update(rank_percentile=0.5, top_hit=cfg.top_fraction, n_thermals=0)
     return dict(scores=scores, n_samples=int(len(y)), n_flights=len(chosen), top_fraction=cfg.top_fraction)
+
+
+def _share_static(terrain: Terrain, models: dict, cache_dir: str) -> bool:
+    """Write (once per DEM and feature set) the terrain layers the networks need over the whole DEM, and let
+    their factories read their windows from it. False if no model can share them."""
+    import hashlib
+
+    from ..lift import features as ft
+
+    sharing = [f for f in models.values() if hasattr(f, "share_static")]
+    if not sharing:
+        return False
+    names = tuple(dict.fromkeys(n for f in sharing for n in f.feature_names))
+    layers = ft.static_layers(names)
+    digest = hashlib.sha256()
+    digest.update(np.ascontiguousarray(terrain.z).tobytes())
+    digest.update(repr((terrain.lon0, terrain.lat0, terrain.cell_deg, layers)).encode())
+    path = os.path.join(cache_dir, f"terrain_layers_{digest.hexdigest()[:16]}.npy")
+    if not os.path.exists(path):
+        os.makedirs(cache_dir, exist_ok=True)
+        t0 = time.perf_counter()
+        ft.write_static(terrain, names, path + ".part.npy")
+        os.replace(path + ".part.npy", path)
+        size = os.path.getsize(path) / 1e9
+        print(
+            f"[evaluate] {len(layers)} terrain layers over the DEM in {time.perf_counter() - t0:.0f} s -> {path}"
+            f" ({size:.1f} GB, delete it when done)"
+        )
+    else:
+        print(f"[evaluate] terrain layers read from {path}")
+    for f in sharing:
+        f.share_static(path, layers, terrain)
+    return True
+
+
+def _bootstrap(scores: dict, ranks: dict, cfg: EvalConfig) -> None:
+    """95 % confidence intervals of the thermal rank and of the top share, by resampling the FLIGHTS (the
+    thermals of a flight share its day and its pilot: they are not independent), and of the paired difference
+    of thermal rank with the analytical model (same resampled flights for both: the noise they share cancels)."""
+    names = list(ranks)
+    if not names or not ranks[names[0]]:
+        return
+    count = np.array([len(r) for r in ranks[names[0]]], dtype=float)
+    rank_sum = {n: np.array([r.sum() for r in ranks[n]]) for n in names}
+    top_sum = {n: np.array([(r >= 1 - cfg.top_fraction).sum() for r in ranks[n]], dtype=float) for n in names}
+    idx = np.random.default_rng(0).integers(0, len(count), (cfg.n_boot, len(count)))
+    total = np.maximum(count[idx].sum(axis=1), 1.0)
+    ref = cfg.reference if cfg.reference in names else names[0]
+    for n in names:
+        rank = rank_sum[n][idx].sum(axis=1) / total
+        top = top_sum[n][idx].sum(axis=1) / total
+        diff = (rank_sum[n] - rank_sum[ref])[idx].sum(axis=1) / total
+        scores[n].update(
+            rank_ci=tuple(np.percentile(rank, [2.5, 97.5])),
+            top_ci=tuple(np.percentile(top, [2.5, 97.5])),
+            rank_diff=float((rank_sum[n].sum() - rank_sum[ref].sum()) / max(count.sum(), 1.0)),
+            rank_diff_ci=tuple(np.percentile(diff, [2.5, 97.5])),
+            reference=ref,
+        )
 
 
 def _scores(p: np.ndarray, y: np.ndarray, w: np.ndarray, ranks: np.ndarray, top_fraction: float) -> dict:
@@ -274,6 +346,17 @@ def print_scores(result: dict) -> None:
             f"{name:<28}{s['pearson']:>10.3f}{s['mae']:>8.3f}{s['bce']:>8.4f}"
             f"{s['rank_percentile']:>14.3f}{s['top_hit']:>10.1%}{s['n_thermals']:>10d}"
         )
+    ci = {n: s for n, s in result["scores"].items() if "rank_ci" in s}
+    if ci:
+        ref = next(iter(ci.values()))["reference"]
+        print(f"95 % confidence intervals (bootstrap over the flights), and difference of thermal rank with {ref}:")
+        for name, s in ci.items():
+            lo, hi = s["rank_diff_ci"]
+            verdict = "" if name == ref else "better" if lo > 0 else "worse" if hi < 0 else "not significant"
+            print(
+                f"{name:<28}rank [{s['rank_ci'][0]:.3f}, {s['rank_ci'][1]:.3f}]  top [{s['top_ci'][0]:.1%}, "
+                f"{s['top_ci'][1]:.1%}]  diff {s['rank_diff']:+.3f} [{lo:+.3f}, {hi:+.3f}] {verdict}"
+            )
     print(
         "thermal rank: percentile of the place of each real thermal among the ground around it (0.5 = chance, "
         f"1 = always the best spot); top {top} %: share of thermals in the best {top} % of the ground around "

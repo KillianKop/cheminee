@@ -24,6 +24,7 @@ of the nearest point.
 from __future__ import annotations
 
 import hashlib
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -57,7 +58,12 @@ class DatasetConfig:
     background: str = "map"
     bg_radius_m: float = 3000.0
     bg_min_dist_m: float = 400.0
+    features: tuple[str, ...] | None = None  # network inputs (lift/features.py); None: DEFAULT_FEATURES
     seed: int = 0
+
+    @property
+    def feature_names(self) -> tuple[str, ...]:
+        return ft.check_names(self.features) if self.features is not None else ft.DEFAULT_FEATURES
 
 
 @dataclass
@@ -67,6 +73,7 @@ class ThermalDataset:
     w: np.ndarray  # (n,) sample weight
     group: np.ndarray  # (n,) flight index (used to split train / validation by flight)
     kind: np.ndarray | None = None  # (n,) THERMAL, GLIDE or BACKGROUND
+    feature_names: tuple[str, ...] = ft.DEFAULT_FEATURES  # columns of X
 
     def __len__(self) -> int:
         return len(self.y)
@@ -228,16 +235,18 @@ def samples_from_track(
     if fs is None:
         return None
     hours = fs.t_s / 3600.0
+    names = cfg.feature_names  # `stack` holds ft.static_layers(names)
     static = ft.sample_static(terrain, stack, fs.x, fs.y)
+    lat, lon = terrain.lat_mid, terrain.lon_mid
     if len(fs.points) > 1:  # weather of the nearest point of the flight
         near = nearest_weather(fs, terrain)
-        X = np.zeros((len(fs.x), len(ft.FEATURE_NAMES)), dtype=np.float32)
+        X = np.zeros((len(fs.x), len(names)), dtype=np.float32)
         for k, q in enumerate(fs.points):
             m = near == k
             if m.any():
-                X[m] = ft.assemble(static[m], track.day_of_year, hours[m], terrain.lat_mid, terrain.lon_mid, q.weather)
+                X[m] = ft.assemble(static[m], track.day_of_year, hours[m], lat, lon, q.weather, names)
     else:
-        X = ft.assemble(static, track.day_of_year, hours, terrain.lat_mid, terrain.lon_mid, fs.weather)
+        X = ft.assemble(static, track.day_of_year, hours, lat, lon, fs.weather, names)
     return X, fs.target, fs.weight, fs.kind
 
 
@@ -277,7 +286,9 @@ def iter_flights(terrain: Terrain, igc_paths: list, cfg: DatasetConfig, sample=N
 
 def build_dataset(terrain: Terrain, igc_paths: list, cfg: DatasetConfig | None = None) -> ThermalDataset:
     cfg = cfg or DatasetConfig()
-    stack = ft.static_stack(terrain)
+    t0 = time.perf_counter()
+    stack = ft.static_stack(terrain, cfg.feature_names)
+    print(f"[dataset] {len(stack)} terrain layers over the DEM in {time.perf_counter() - t0:.0f} s")
     Xs, ys, ws, gs, ks = [], [], [], [], []
 
     def sample(track, rng, weather):
@@ -297,7 +308,9 @@ def build_dataset(terrain: Terrain, igc_paths: list, cfg: DatasetConfig | None =
         ks.append(res[3])
     if not Xs:
         raise ValueError("No usable flight: check that the IGC tracks overlap the DEM.")
-    ds = ThermalDataset(np.vstack(Xs), np.concatenate(ys), np.concatenate(ws), np.concatenate(gs), np.concatenate(ks))
+    ds = ThermalDataset(
+        np.vstack(Xs), np.concatenate(ys), np.concatenate(ws), np.concatenate(gs), np.concatenate(ks), cfg.feature_names
+    )
     print(
         f"[dataset] {len(Xs)} flights ({skipped} skipped, {n_sidecar} with a weather file), {len(ds)} samples, "
         f"mean target {np.average(ds.y, weights=ds.w):.2f}"

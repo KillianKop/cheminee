@@ -98,6 +98,86 @@ class Terrain:
             self._tpi[radius_m] = self.z - ndimage.uniform_filter(self.z, 2 * r + 1, mode="nearest")
         return self._tpi[radius_m]
 
+    def tpi_disc(self, radius_m: float) -> np.ndarray:
+        """Topographic position index of Weiss (2001), as used by De Reu et al. (2013): altitude minus the mean
+        altitude of the cells within a DISC of radius_m (m). Cells beyond the DEM edge are left out of the mean.
+        Positive on ridges and spurs, negative in valleys; the radius sets the scale of the landform."""
+        key = ("disc", radius_m)
+        if key not in self._tpi:
+            from scipy.signal import fftconvolve
+
+            ry, rx = int(radius_m / self.dy), int(radius_m / self.dx)
+            yy, xx = np.mgrid[-ry : ry + 1, -rx : rx + 1]
+            disc = ((yy * self.dy) ** 2 + (xx * self.dx) ** 2 <= radius_m**2).astype(np.float32)
+            total = fftconvolve(self.z.astype(np.float64), disc, mode="same")
+            count = fftconvolve(np.ones(self.z.shape), disc, mode="same")
+            self._tpi[key] = (self.z - total / np.maximum(count, 1.0)).astype(np.float32)
+        return self._tpi[key]
+
+    def curvatures(self, smooth_m: float = 90.0) -> tuple[np.ndarray, np.ndarray]:
+        """(profile, plan) curvature in 1/m, positive where the ground is convex (spurs, slope breaks, ridges).
+
+        Partial derivatives of the 3 x 3 polynomial of Zevenbergen & Thorne (1987) (central differences), and the
+        curvature formulas of Shary (1995) and Florinsky (1998), with p = dz/dx, q = dz/dy, r, s, t the second
+        derivatives:
+            profile (along the slope)  k_v = -(p^2 r + 2 p q s + q^2 t) / ((p^2 + q^2) (1 + p^2 + q^2)^1.5)
+            plan (along the contour)   k_h = -(q^2 r - 2 p q s + p^2 t) / ((p^2 + q^2) (1 + p^2 + q^2)^0.5)
+        Curvatures amplify DEM noise (Florinsky 1998): the DEM is first smoothed by a gaussian of sigma smooth_m.
+        Both are 0 on flat ground, where they are not defined.
+        """
+        key = ("curv", smooth_m)
+        if key not in self._tpi:
+            z = ndimage.gaussian_filter(self.z.astype(np.float64), (smooth_m / self.dy, smooth_m / self.dx))
+            z = z[::-1]  # row 0 = south edge: axis 0 is y (north), axis 1 is x (east)
+            q, p = np.gradient(z, self.dy, self.dx)
+            t, s = np.gradient(q, self.dy, self.dx)
+            _, r = np.gradient(p, self.dy, self.dx)
+            g2 = p**2 + q**2
+            ok = g2 > 1e-6  # slope above 0.06 degrees
+            den = np.where(ok, g2, 1.0)
+            k_v = np.where(ok, -(p**2 * r + 2 * p * q * s + q**2 * t) / (den * (1 + g2) ** 1.5), 0.0)
+            k_h = np.where(ok, -(q**2 * r - 2 * p * q * s + p**2 * t) / (den * np.sqrt(1 + g2)), 0.0)
+            self._tpi[key] = (k_v[::-1].astype(np.float32), k_h[::-1].astype(np.float32))
+        return self._tpi[key]
+
+    def horizon(self, n_az: int = 16, max_dist_m: float = 3000.0) -> np.ndarray:
+        """(n_az, ny, nx) elevation angle of the horizon (rad) in n_az azimuths (k * 360 / n_az degrees, 0 = north,
+        clockwise): the largest angle atan(dz / d) of the terrain seen from each cell within max_dist_m, as in
+        Dozier & Frew (1990). Negative when the ground drops away in that direction. The ray is sampled every
+        cell up to 10 cells, then at distances growing by 6 % (the DEM beyond its edge is left out: an edge cell
+        sees a flat horizon there). A cell is in a cast shadow when the sun is below its horizon. Not cached:
+        16 float32 layers of a large DEM weigh gigabytes."""
+        cell = min(self.dx, self.dy)
+        dists, d = [], cell
+        while d <= max_dist_m:
+            dists.append(d)
+            d = d + cell if d < 10 * cell else d * 1.06
+        out = np.zeros((n_az, self.ny, self.nx), dtype=np.float32)
+        for k in range(n_az):
+            az = 2 * np.pi * k / n_az
+            best = np.full(self.z.shape, -np.inf, dtype=np.float32)  # tan of the horizon angle
+            seen = set()
+            for d in dists:
+                dc, dr = int(round(d * np.sin(az) / self.dx)), int(round(-d * np.cos(az) / self.dy))
+                if (dr, dc) in seen or (dr, dc) == (0, 0):
+                    continue
+                seen.add((dr, dc))
+                if abs(dr) >= self.ny or abs(dc) >= self.nx:
+                    continue
+                dist = float(np.hypot(dr * self.dy, dc * self.dx))
+                dst = (slice(max(-dr, 0), self.ny - max(dr, 0)), slice(max(-dc, 0), self.nx - max(dc, 0)))
+                src = (slice(max(dr, 0), self.ny - max(-dr, 0)), slice(max(dc, 0), self.nx - max(-dc, 0)))
+                np.maximum(best[dst], (self.z[src] - self.z[dst]) / dist, out=best[dst])
+            out[k] = np.arctan(np.where(np.isfinite(best), best, 0.0))
+        return out
+
+    def sky_view_factor(self, n_az: int = 16, max_dist_m: float = 3000.0, horizon: np.ndarray | None = None):
+        """Share of the sky hemisphere visible from each cell, 1 on a plain, lower in gorges and at the foot of
+        cliffs: SVF = 1 - mean over the azimuths of sin(max(horizon angle, 0)) (Zakšek, Oštir & Kokalj 2011).
+        `horizon`: the result of `horizon(n_az, max_dist_m)` if already computed."""
+        horizon = self.horizon(n_az, max_dist_m) if horizon is None else horizon
+        return (1.0 - np.mean(np.sin(np.maximum(horizon, 0.0)), axis=0)).astype(np.float32)
+
     def uphill(self, smooth_m: float = 500.0) -> tuple[np.ndarray, np.ndarray]:
         """Unit-ish vector field (east, north) pointing up the large-scale slope.
 

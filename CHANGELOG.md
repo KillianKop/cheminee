@@ -8,6 +8,20 @@ The flight package has its own version number (`version` in the JSON, see [docs/
 
 ### Added
 
+- Eight terrain features with a published definition (`lift/features.py`, references in docs/model.md 4.3):
+  disc TPI at 300 m and 2 km (Weiss 2001; De Reu et al. 2013), profile and plan curvature (Shary 1995;
+  Florinsky 1998), sky view factor (Zakšek et al. 2011), cast shadows from horizon angles (Dozier & Frew 1990),
+  direct insolation since sunrise (Kumar et al. 1997) and maximum upwind slope (Winstral et al. 2002); new
+  `Terrain.tpi_disc`, `curvatures`, `horizon` and `sky_view_factor`, checked against analytical solutions.
+- Checkpoints list their features and only those are computed: the networks trained on the 21 first features
+  keep loading. New networks take the 21 first features and the 4 landform ones (`DEFAULT_FEATURES`, thermal
+  rank +0.013 [+0.009, +0.017] on held-out flights); the horizon features, not significant, are opt-in
+  (`cheminee train --features all`, `DatasetConfig.features`).
+- `evaluate`: 95 % confidence intervals by bootstrap over the flights, and the paired difference of thermal rank
+  with a reference model (`--reference`, the analytical model by default), marked significant or not. The terrain layers
+  of the networks are computed once over the whole DEM and shared by the workers through a file in
+  `data/cache/` (`--cache-dir`, reused by the next evaluations), so the features are exact up to the edge of a
+  window; the sun of `insolation_since_sunrise_h` is computed once per distinct hour.
 - Training weights per kind of sample: `cheminee train --glide-weight W --background-weight W
   --background-ratio R` (`DatasetConfig.glide_weight`, `bg_weight`, `bg_ratio`). Low glides outnumber the
   thermal samples about 15 to 1 and drove the loss; the background samples weighed about 1.5 % of it. `train`

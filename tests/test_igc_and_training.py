@@ -12,6 +12,15 @@ from cheminee.training.dataset import weather_from_track
 from cheminee.weather import Weather
 
 
+def same_scores(a: dict, b: dict, abs_tol: float | None = None) -> bool:
+    """Scores of `evaluate` equal key by key (numbers and intervals approximately, names exactly)."""
+    assert a.keys() == b.keys()
+    for key, value in a.items():
+        expected = value if isinstance(value, str) else pytest.approx(value, abs=abs_tol, nan_ok=True)
+        assert b[key] == expected, key
+    return True
+
+
 @pytest.fixture(scope="module")
 def igc_dir(terrain, tmp_path_factory):
     out = tmp_path_factory.mktemp("igc")
@@ -63,7 +72,7 @@ def test_feature_matrix_shape(terrain):
 
 def test_training_pipeline_end_to_end(terrain, igc_dir, tmp_path):
     ds = build_dataset(terrain, list(igc_dir.glob("*.igc")))
-    assert len(ds) > 200 and ds.X.shape[1] == len(ft.FEATURE_NAMES)
+    assert len(ds) > 200 and ds.X.shape[1] == len(ft.DEFAULT_FEATURES)
     assert 0.0 <= ds.y.min() and ds.y.max() <= 1.0
     ckpt = tmp_path / "net.pt"
     _, history = train(ds, TrainConfig(epochs=8), str(ckpt))
@@ -113,7 +122,11 @@ def test_evaluate_ranks_models_on_the_validation_flights(terrain, igc_dir):
     assert set(s) == {"heuristic", "flat", "constant (mean target)"}
     # parallel workers (picklable factories) give the same scores
     two = evaluate(terrain, paths, {"heuristic": HeuristicLift}, EvalConfig(0.5, 0, 3000.0, 1000.0), workers=2)
-    assert two["scores"]["heuristic"] == pytest.approx(s["heuristic"], nan_ok=True)
+    one = s["heuristic"]
+    assert same_scores(one, two["scores"]["heuristic"]) and one["reference"] == "heuristic"
+    # bootstrap over the flights: the interval holds the mean, the reference differs from itself by 0
+    assert one["rank_ci"][0] <= one["rank_percentile"] <= one["rank_ci"][1]
+    assert one["rank_diff"] == 0.0 and s["flat"]["rank_diff_ci"][1] < 0  # flat is significantly worse
     win = crop(terrain, 1000.0, 2000.0, 3000.0, 5000.0)  # a window keeps the geographic position of the cells
     lon, lat = terrain.xy_to_lonlat(2000.0, 3500.0)
     assert np.isclose(win.sample(win.z, *win.lonlat_to_xy(lon, lat)), terrain.sample(terrain.z, 2000.0, 3500.0), atol=1)
@@ -176,7 +189,7 @@ def test_neural_field_on_a_mask_and_masked_evaluation(terrain, igc_dir, tmp_path
     cfg = EvalConfig(val_fraction=0.5, tile_m=3000.0, margin_m=1000.0)
     paths = sorted(igc_dir.glob("*.igc"))
     s = evaluate(terrain, paths, {"masked": NeuralFactory(ckpt), "full": Full}, cfg)["scores"]
-    assert s["masked"] == pytest.approx(s["full"], abs=1e-6)
+    assert same_scores(s["full"], s["masked"], abs_tol=1e-6)
 
 
 def test_validation_flights_recorded_by_train(terrain, igc_dir, tmp_path):
@@ -206,7 +219,7 @@ def test_validation_flights_recorded_by_train(terrain, igc_dir, tmp_path):
     rebuilt = evaluate(terrain, paths, {"h": HeuristicLift}, cfg)
     recorded = evaluate(terrain, paths, {"h": HeuristicLift}, cfg, validation=val["flights"])
     assert recorded["n_flights"] == rebuilt["n_flights"] == len(val["flights"])
-    assert recorded["scores"]["h"] == pytest.approx(rebuilt["scores"]["h"], nan_ok=True)
+    assert same_scores(rebuilt["scores"]["h"], recorded["scores"]["h"])
 
 
 def test_sample_weights_by_kind_and_thermal_auc(terrain, igc_dir):
@@ -244,3 +257,23 @@ def test_evaluate_prepare_gets_every_window(terrain, igc_dir):
     for lon0, lat0, lon1, lat1, day in seen[0]:
         assert lon_lo - 1e-9 <= lon0 < lon1 <= lon_hi + 1e-9 and lat_lo - 1e-9 <= lat0 < lat1 <= lat_hi + 1e-9
         assert 1 <= day <= 366
+
+
+def test_evaluate_shares_the_terrain_layers(terrain, igc_dir, tmp_path, capsys):
+    """With a cache directory the layers are written once and reused by the next evaluation."""
+    import torch
+
+    from cheminee.lift.neural import NeuralFactory, ThermalNet, save_checkpoint
+    from cheminee.training.evaluate import EvalConfig, evaluate
+
+    torch.manual_seed(0)
+    ckpt = str(tmp_path / "net.pt")
+    save_checkpoint(ckpt, ThermalNet(len(ft.FEATURE_NAMES)).eval(), (64, 64, 32), {})
+    paths = sorted(igc_dir.glob("*.igc"))
+    cfg = EvalConfig(val_fraction=0.5, tile_m=3000.0)
+    cache = str(tmp_path / "cache")
+    first = evaluate(terrain, paths, {"net": NeuralFactory(ckpt)}, cfg, cache_dir=cache)["scores"]["net"]
+    assert "terrain layers over the DEM" in capsys.readouterr().out
+    again = evaluate(terrain, paths, {"net": NeuralFactory(ckpt)}, cfg, cache_dir=cache, workers=2)["scores"]["net"]
+    assert "terrain layers read from" in capsys.readouterr().out
+    assert same_scores(first, again)

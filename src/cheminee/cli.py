@@ -424,6 +424,7 @@ def evaluate_setup(args):
         seed=split.get("seed", EvalConfig.seed),
         max_flights=args.max_flights,
         radius_m=args.radius_m,
+        reference=args.reference or "heuristic",
     )
     return Terrain.from_asc(args.dem), paths, models, cfg, validation
 
@@ -433,7 +434,9 @@ def cmd_evaluate(args) -> None:
     from .training.evaluate import evaluate, print_scores
 
     terrain, paths, models, cfg, validation = evaluate_setup(args)
-    print_scores(evaluate(terrain, paths, models, cfg, workers=args.workers, validation=validation))
+    print_scores(
+        evaluate(terrain, paths, models, cfg, workers=args.workers, validation=validation, cache_dir=args.cache_dir)
+    )
 
 
 def add_evaluate_args(sp: argparse.ArgumentParser) -> None:
@@ -443,12 +446,28 @@ def add_evaluate_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--max-flights", type=int, help="evaluate only the first N validation flights (quicker)")
     sp.add_argument("--radius-m", type=float, default=3000.0, help="ranking of a thermal among the ground around")
     sp.add_argument(
+        "--reference", help="model the others are compared with, with confidence intervals (default: heuristic)"
+    )
+    sp.add_argument(
+        "--cache-dir",
+        default=os.path.join("data", "cache"),
+        help="where the terrain layers of the whole DEM are kept between evaluations (git-ignored)",
+    )
+    sp.add_argument(
         "--workers",
         type=int,
         default=max(1, (os.cpu_count() or 4) // 4),
         help="parallel processes (default: a quarter of the logical CPUs; the network fields are limited by "
         "memory bandwidth, more processes do not go faster: 3 and 6 take the same time on a 6-core laptop)",
     )
+
+
+def _feature_list(spec: str) -> tuple[str, ...]:
+    """`default`, `base` (the 21 first features), `all`, or names separated by commas."""
+    from .lift import features as ft
+
+    named = {"default": ft.DEFAULT_FEATURES, "base": ft.BASE_FEATURES, "all": ft.FEATURE_NAMES}
+    return named[spec] if spec in named else ft.check_names(n.strip() for n in spec.split(",") if n.strip())
 
 
 def cmd_train(args) -> None:
@@ -469,6 +488,7 @@ def cmd_train(args) -> None:
         bg_weight=args.background_weight,
         bg_ratio=args.background_ratio,
         glide_weight=args.glide_weight,
+        features=_feature_list(args.features),
     )
     dataset = build_dataset(Terrain.from_asc(args.dem), paths, data_cfg)
     cfg = TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed)
@@ -570,6 +590,11 @@ def main(argv=None) -> None:
         type=float,
         default=1.0,
         help="weight of a low glide sample (a thermal sample: 1); glides outnumber thermals ~15 to 1",
+    )
+    sp.add_argument(
+        "--features",
+        default="default",
+        help="network inputs: default (21 base + 4 landform features), base, all, or names separated by commas",
     )
     sp.set_defaults(func=cmd_train)
 

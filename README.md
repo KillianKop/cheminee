@@ -222,6 +222,7 @@ planner needs. The checkpoint records the options (`meta.dataset`).
 | `--background-weight` | `0.03` | weight of a background sample (a thermal sample weighs 1) |
 | `--background-ratio` | `0.5` | background samples drawn per thermal sample |
 | `--glide-weight` | `1.0` | weight of a low glide sample; glides outnumber thermal samples about 15 to 1 |
+| `--features` | `default` | network inputs: `default` (21 base + 4 landform features), `base`, `all`, or names separated by commas |
 
 `train` prints the *thermal AUC* of the validation flights: the probability that a thermal sample scores above
 a background sample (0.5 = chance). With `--background near-track` it says whether the network finds the
@@ -245,7 +246,10 @@ best tenth of the ground around, chance = 10 %). A constant model gives the base
 quick look; the flights are scored in parallel processes (`--workers`, 3 on a 6-core laptop). The network is
 only run on the cells the scores read, and `train` records its validation flights in the checkpoint (indices
 and a fingerprint of the file names, no names), so `evaluate` reads those flights only: a few minutes for 177
-validation flights on a 150 km DEM.
+validation flights on a 150 km DEM. The terrain layers of the whole DEM are computed once and kept in
+`data/cache/` (about 4 GB for a 150 km DEM with every feature; git-ignored, delete it when done). Each score
+comes with a 95 % confidence interval (bootstrap over the flights), and `--reference MODEL` says whether a
+model is significantly better than another.
 
 Each `flight.igc` can come with a `flight.weather.json`. `fetch-weather` takes the weather at three points of
 the flight: the turnpoints of a triangle, or the takeoff, the middle and the farthest point of a straight or

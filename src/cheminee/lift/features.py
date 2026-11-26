@@ -3,6 +3,18 @@
 A sample is a (ground point, instant, weather) triple. Features are split in:
 - static features, depending on the terrain only (pre-computed once per DEM);
 - dynamic features, depending on the sun position (day, hour) and on the weather.
+
+A network is trained on a list of feature names (saved in its checkpoint) and only those are computed for it:
+adding a feature here keeps the older checkpoints usable. Never change the meaning of an existing name.
+
+Terrain features and their references (see docs/model.md, section 4.3):
+- tpi_*: topographic position index, Weiss (2001); multi-scale use, De Reu et al. (2013);
+- *_curvature_km: profile and plan curvature, Shary (1995) and Florinsky (1998), on the derivatives of the
+  Zevenbergen & Thorne (1987) polynomial;
+- horizon angles, cast shadows: Dozier & Frew (1990); sky view factor: Zakšek, Oštir & Kokalj (2011);
+- insolation_since_sunrise_h: direct-beam insolation on the slope with shadows, integrated in time (the
+  geometric part of the model of Kumar, Skidmore & Knowles 1997: no atmosphere, clouds are in cloud_shading);
+- wind_shelter_rad: maximum upwind slope Sx of Winstral, Elder & Davis (2002).
 """
 
 from __future__ import annotations
@@ -12,8 +24,16 @@ import numpy as np
 from ..domain import Terrain, sun_position, sun_vector
 from ..weather import Weather
 
-STATIC_NAMES = ("z_km", "slope_rad", "normal_east", "normal_north", "tpi_100m", "uphill_east", "uphill_north")
-DYNAMIC_NAMES = (
+BASE_STATIC = ("z_km", "slope_rad", "normal_east", "normal_north", "tpi_100m", "uphill_east", "uphill_north")
+TERRAIN_STATIC = (
+    "tpi_300m_radius",  # disc TPI, units of 100 m
+    "tpi_2000m_radius",
+    "profile_curvature_km",  # 1/km, > 0 convex along the slope (slope break, top of a face)
+    "plan_curvature_km",  # 1/km, > 0 convex along the contour (spur, ridge)
+    "sky_view_factor",
+)
+STATIC_NAMES = BASE_STATIC + TERRAIN_STATIC
+BASE_DYNAMIC = (
     "insolation_now",
     "insolation_1h_ago",
     "insolation_2h_ago",
@@ -29,72 +49,207 @@ DYNAMIC_NAMES = (
     "sin_solar_hour",
     "cos_solar_hour",
 )
+HORIZON_DYNAMIC = ("sunlit_now", "insolation_since_sunrise_h", "wind_shelter_rad")
+DYNAMIC_NAMES = BASE_DYNAMIC + HORIZON_DYNAMIC
 FEATURE_NAMES = STATIC_NAMES + DYNAMIC_NAMES
+BASE_FEATURES = BASE_STATIC + BASE_DYNAMIC  # the 21 features of the first networks
+GEOMORPH = ("tpi_300m_radius", "tpi_2000m_radius", "profile_curvature_km", "plan_curvature_km")
+# Features of a new network. On 177 held-out flights the landform ones (GEOMORPH) raised the thermal rank by
+# +0.013 [+0.009, +0.017] (95 % CI, paired bootstrap over the flights); the horizon ones (sky view factor,
+# shadows, insolation since sunrise, wind shelter) by +0.002 [-0.001, +0.004], not significant: they stay
+# available (DatasetConfig.features) but are left out, as they cost 16 more terrain layers.
+DEFAULT_FEATURES = tuple(n for n in FEATURE_NAMES if n in BASE_FEATURES or n in GEOMORPH)
+
 SUN_LAGS_H = (0.0, 1.0, 2.0)  # the network learns the heating delay from these
 WIND_REF_MS = 5.0  # wind normalisation
+N_AZIMUTHS = 16  # horizon directions, every 22.5 degrees
+HORIZON_M = 3000.0  # horizon search distance (evaluation windows need this margin)
+CURVATURE_SMOOTH_M = 90.0  # gaussian pre-smoothing of the DEM for the curvatures (3 cells of COP30)
+INSOLATION_STEP_H = 0.25
+CALM_MS = 0.5  # below: no wind direction, no shelter
+HORIZON_LAYERS = tuple(f"horizon_{k:02d}" for k in range(N_AZIMUTHS))  # internal static layers (not inputs)
+TERRAIN_REACH_M = HORIZON_M  # farthest terrain a static feature of a cell looks at
 
 
-def static_stack(terrain: Terrain) -> np.ndarray:
-    """(n_static, ny, nx) stack of terrain-only features."""
+def check_names(names) -> tuple[str, ...]:
+    names = tuple(names)
+    unknown = [n for n in names if n not in FEATURE_NAMES]
+    if unknown:
+        raise ValueError(f"unknown features {unknown}: this version of cheminee knows {list(FEATURE_NAMES)}")
+    return names
+
+
+def static_layers(names=FEATURE_NAMES) -> tuple[str, ...]:
+    """Layers of the static stack for these features: the base terrain layers (the dynamic features use them),
+    the new terrain features asked for, and the horizon angles if a feature needs them."""
+    names = check_names(names)
+    layers = BASE_STATIC + tuple(n for n in TERRAIN_STATIC if n in names)
+    if any(n in names for n in HORIZON_DYNAMIC):
+        layers += HORIZON_LAYERS
+    return layers
+
+
+def static_stack(terrain: Terrain, names=FEATURE_NAMES) -> np.ndarray:
+    """(n_layers, ny, nx) stack of the terrain-only layers of `static_layers(names)`."""
+    layers = static_layers(names)
+    out = np.empty((len(layers), terrain.ny, terrain.nx), dtype=np.float32)
+    _fill_layers(terrain, layers, out)
+    return out
+
+
+def write_static(terrain: Terrain, names, path: str) -> tuple[str, ...]:
+    """Write the static stack of `static_layers(names)` to a .npy file, layer by layer (a large DEM does not need
+    the whole stack in memory). Read it back with np.load(path, mmap_mode="r"): parallel processes then share
+    one copy through the page cache. Returns the layer names."""
+    layers = static_layers(names)
+    out = np.lib.format.open_memmap(path, mode="w+", dtype=np.float32, shape=(len(layers), terrain.ny, terrain.nx))
+    _fill_layers(terrain, layers, out)
+    out.flush()
+    del out
+    return layers
+
+
+def _fill_layers(terrain: Terrain, layers: tuple[str, ...], out: np.ndarray) -> None:
     up_x, up_y = terrain.uphill()
-    return np.stack(
-        [terrain.z / 1000.0, terrain.slope, terrain.normal[0], terrain.normal[1], terrain.tpi() / 100.0, up_x, up_y]
-    ).astype(np.float32)
+    grids = {
+        "z_km": terrain.z / 1000.0,
+        "slope_rad": terrain.slope,
+        "normal_east": terrain.normal[0],
+        "normal_north": terrain.normal[1],
+        "tpi_100m": terrain.tpi() / 100.0,
+        "uphill_east": up_x,
+        "uphill_north": up_y,
+    }
+    horizon = None
+    if "sky_view_factor" in layers or HORIZON_LAYERS[0] in layers:
+        horizon = terrain.horizon(N_AZIMUTHS, HORIZON_M)
+    for k, name in enumerate(layers):
+        if name in grids:
+            out[k] = grids[name]
+        elif name == "tpi_300m_radius":
+            out[k] = terrain.tpi_disc(300.0) / 100.0
+        elif name == "tpi_2000m_radius":
+            out[k] = terrain.tpi_disc(2000.0) / 100.0
+        elif name == "profile_curvature_km":
+            out[k] = terrain.curvatures(CURVATURE_SMOOTH_M)[0] * 1000.0
+        elif name == "plan_curvature_km":
+            out[k] = terrain.curvatures(CURVATURE_SMOOTH_M)[1] * 1000.0
+        elif name == "sky_view_factor":
+            out[k] = terrain.sky_view_factor(N_AZIMUTHS, HORIZON_M, horizon)
+        else:  # horizon_kk
+            out[k] = horizon[int(name[-2:])]
 
 
 def sample_static(terrain: Terrain, stack: np.ndarray, x, y) -> np.ndarray:
-    """(n_points, n_static) static features at metric coordinates (bilinear)."""
+    """(n_points, n_layers) static layers at metric coordinates (bilinear)."""
     return np.stack([terrain.sample(layer, x, y) for layer in stack], axis=1)
 
 
-def assemble(static: np.ndarray, day_of_year, hour_utc, lat_deg: float, lon_deg: float, weather: Weather) -> np.ndarray:
-    """Build the (n_points, n_features) matrix for ONE weather situation.
+def horizon_at(horizon: np.ndarray, az_deg) -> np.ndarray:
+    """Horizon angle (rad) of each point in the azimuth az_deg (scalar or per point), linearly interpolated
+    between the two nearest of the N_AZIMUTHS directions. `horizon` is (n_points, N_AZIMUTHS)."""
+    n_az = horizon.shape[1]
+    if np.ndim(az_deg) == 0:  # one azimuth for every point: two columns
+        pos = float(np.mod(az_deg, 360.0)) / 360.0 * n_az
+        i0, f = int(np.floor(pos)) % n_az, pos - np.floor(pos)
+        return horizon[:, i0] * (1.0 - f) + horizon[:, (i0 + 1) % n_az] * f
+    pos = np.broadcast_to(np.mod(np.asarray(az_deg, dtype=float), 360.0) / 360.0 * n_az, (len(horizon),))
+    i0 = np.floor(pos).astype(int) % n_az
+    f = pos - np.floor(pos)
+    rows = np.arange(len(horizon))
+    return horizon[rows, i0] * (1.0 - f) + horizon[rows, (i0 + 1) % n_az] * f
 
-    `static` is (n_points, n_static); `day_of_year` is a scalar; `hour_utc` is a scalar or
-    an (n_points,) array. Weather quantities are evaluated hour by hour.
+
+def _incidence(nx, ny, nz, az_deg, el_deg) -> np.ndarray:
+    s = sun_vector(az_deg, el_deg)
+    return np.clip(nx * s[..., 0] + ny * s[..., 1] + nz * s[..., 2], 0, 1)
+
+
+def insolation_since_sunrise(nx, ny, nz, horizon, day_of_year, hour_utc, lat_deg, lon_deg) -> np.ndarray:
+    """Direct-beam insolation received by each point since sunrise, in hours of sun at normal incidence:
+    the integral of cos(incidence) while the sun is above the local horizon (midpoint rule, steps of
+    INSOLATION_STEP_H, going back from hour_utc until the sun is below the astronomical horizon)."""
+    n = len(nx)
+    hours, inverse = np.unique(np.broadcast_to(np.asarray(hour_utc, dtype=float), (n,)), return_inverse=True)
+    total, alive_h = np.zeros(n), np.ones(len(hours), dtype=bool)
+    dt = INSOLATION_STEP_H
+    for k in range(int(24 / dt)):
+        az, el = sun_position(day_of_year, hours - (k + 0.5) * dt, lat_deg, lon_deg)  # once per distinct hour
+        alive_h &= el > 0
+        if not alive_h.any():
+            break
+        if len(hours) == 1:  # a field: one sun position for every cell
+            az, el, alive = float(az[0]), float(el[0]), bool(alive_h[0])
+        else:
+            az, el, alive = az[inverse], el[inverse], alive_h[inverse]
+        lit = np.radians(el) > horizon_at(horizon, az)
+        total += dt * alive * lit * _incidence(nx, ny, nz, az, el)
+    return total
+
+
+def assemble(
+    static: np.ndarray, day_of_year, hour_utc, lat_deg: float, lon_deg: float, weather: Weather, names=FEATURE_NAMES
+) -> np.ndarray:
+    """Build the (n_points, len(names)) matrix for ONE weather situation.
+
+    `static` is (n_points, n_layers) with the layers of `static_layers(names)`; `day_of_year` is a scalar;
+    `hour_utc` is a scalar or an (n_points,) array. Weather quantities are evaluated hour by hour.
     """
+    names = check_names(names)
+    layers = static_layers(names)
     n = len(static)
+    col = {name: static[:, k] for k, name in enumerate(layers)}
     hour = np.broadcast_to(np.asarray(hour_utc, dtype=float), (n,))
     solar = hour + lon_deg / 15.0
-    z_m, slope, nx, ny = static[:, 0] * 1000.0, static[:, 1], static[:, 2], static[:, 3]
+    z_m, slope, nx, ny = col["z_km"] * 1000.0, col["slope_rad"], col["normal_east"], col["normal_north"]
     nz = np.cos(slope)
+    out = dict(col)
 
-    cols = [static]
     hours, inverse = np.unique(hour, return_inverse=True)  # the sun depends on time only: once per distinct hour
-    for lag in SUN_LAGS_H:
+    for lag, name in zip(SUN_LAGS_H, ("insolation_now", "insolation_1h_ago", "insolation_2h_ago")):
         az, el = sun_position(day_of_year, hours - lag, lat_deg, lon_deg)
         s, el = sun_vector(az, el)[inverse], el[inverse]
-        cols.append((np.clip(nx * s[:, 0] + ny * s[:, 1] + nz * s[:, 2], 0, 1) * (el > 0))[:, None])
+        out[name] = np.clip(nx * s[:, 0] + ny * s[:, 1] + nz * s[:, 2], 0, 1) * (el > 0)
         if lag == 0.0:
-            sin_el = np.clip(np.sin(np.radians(el)), 0, 1)
+            out["sin_sun_elevation"] = np.clip(np.sin(np.radians(el)), 0, 1)
+            az_now, el_now = az[inverse], el
 
     # Weather is piecewise evaluated on the distinct (rounded) hours of the samples.
-    exposure, speed, cover, strength, ceiling = (np.zeros(n) for _ in range(5))
+    exposure, speed, cover, strength, ceiling, up_az, synoptic = (np.zeros(n) for _ in range(7))
     slots = np.round(solar * 4) / 4
     for h in np.unique(slots):
         m = slots == h
-        wx, wy = weather.surface_wind(z_m[m], static[m, 5], static[m, 6], float(h))
+        wx, wy = weather.surface_wind(z_m[m], col["uphill_east"][m], col["uphill_north"][m], float(h))
         exposure[m] = -(nx[m] * wx + ny[m] * wy) / WIND_REF_MS
         speed[m] = np.hypot(wx, wy) / WIND_REF_MS
         cover[m] = 1.0 - weather.sun_factor(float(h))  # radiation lost to clouds
         strength[m] = weather.strength(float(h))
         ceiling[m] = np.clip((weather.ceiling(float(h)) - z_m[m]) / 1000.0, 0, 3)
-    snow = (z_m > weather.snow_line_m).astype(float)
+        if "wind_shelter_rad" in names:  # shelter from the synoptic wind (no breeze), where it comes from
+            w = weather.wind_vec(z_m[m], float(h))
+            up_az[m] = np.degrees(np.arctan2(-w[0], -w[1]))
+            synoptic[m] = np.hypot(w[0], w[1])
     year, day_angle = 2 * np.pi * day_of_year / 365.0, 2 * np.pi * solar / 24.0
-    cols += [
-        c[:, None]
-        for c in (
-            sin_el,
-            exposure,
-            speed,
-            cover,
-            strength,
-            ceiling,
-            snow,
-            np.full(n, np.sin(year)),
-            np.full(n, np.cos(year)),
-            np.sin(day_angle),
-            np.cos(day_angle),
-        )
-    ]
-    return np.hstack(cols).astype(np.float32)
+    out.update(
+        wind_exposure=exposure,
+        wind_speed=speed,
+        cloud_shading=cover,
+        thermal_strength=strength,
+        ceiling_above_ground_km=ceiling,
+        snow_covered=(z_m > weather.snow_line_m).astype(float),
+        sin_day=np.full(n, np.sin(year)),
+        cos_day=np.full(n, np.cos(year)),
+        sin_solar_hour=np.sin(day_angle),
+        cos_solar_hour=np.cos(day_angle),
+    )
+    if any(name in names for name in HORIZON_DYNAMIC):
+        horizon = np.stack([col[h] for h in HORIZON_LAYERS], axis=1)
+        if "sunlit_now" in names:
+            out["sunlit_now"] = ((el_now > 0) & (np.radians(el_now) > horizon_at(horizon, az_now))).astype(float)
+        if "insolation_since_sunrise_h" in names:
+            out["insolation_since_sunrise_h"] = insolation_since_sunrise(
+                nx, ny, nz, horizon, day_of_year, hour, lat_deg, lon_deg
+            )
+        if "wind_shelter_rad" in names:
+            out["wind_shelter_rad"] = np.where(synoptic >= CALM_MS, horizon_at(horizon, up_az), 0.0)
+    return np.stack([out[name] for name in names], axis=1).astype(np.float32)

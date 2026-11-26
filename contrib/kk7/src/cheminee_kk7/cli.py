@@ -228,7 +228,16 @@ def cmd_evaluate(args) -> None:
     def fetch_tiles(windows) -> None:
         prefetch(windows, args.kk7_zoom, args.kk7_cache, args.kk7_offline, args.kk7_max_tiles)
 
-    result = evaluate(terrain, paths, models, cfg, workers=args.workers, validation=validation, prepare=fetch_tiles)
+    result = evaluate(
+        terrain,
+        paths,
+        models,
+        cfg,
+        workers=args.workers,
+        validation=validation,
+        prepare=fetch_tiles,
+        cache_dir=args.cache_dir,
+    )
     print_scores(result)
     print(f"[kk7] {KK7_NOTICE}")
 

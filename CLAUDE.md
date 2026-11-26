@@ -17,7 +17,7 @@ The physics is explained in [docs/model.md](docs/model.md). Read it before chang
 ```bash
 pip install -e ".[dev]"                                # once; CPU torch is enough
 tar -xzf data/dem/sample/rasters_COP30_sample.tar.gz -C data/dem/sample/   # once -> data/dem/sample/output_hh.asc
-pytest                                                 # 87 tests, ~20 s, no network
+pytest                                                 # 98 tests, ~40 s, no network
 pytest tests/test_planner.py -k triangle               # one area
 ruff check . && ruff format --check .                  # lint + format check (CI runs both)
 ruff check --fix . && ruff format .                    # fix
@@ -40,8 +40,11 @@ Set `MPLBACKEND=Agg` when running anything that draws without a display.
   Importing `cheminee.planning` must not import torch.
 - Data under other licences (thermal.kk7.ch, CC BY-NC-SA) stay in `contrib/` add-ons. They plug into the web
   page through `web.LiftChoice`; nothing under `src/cheminee` imports `contrib/`, so cheminee stays MIT.
-- Network features must be computed by `lift/features.py` for both training and inference. Changing the feature
-  list invalidates checkpoints (they are refused at load time): retrain `models/thermal_net.pt` in the same PR.
+- Network features must be computed by `lift/features.py` for both training and inference. A checkpoint lists
+  its features and only those are computed for it, so adding a feature keeps older checkpoints valid. Never
+  change the meaning of an existing feature name: add a new name. Unknown names are refused at load time.
+- A new terrain feature needs a published definition (formula and reference in `docs/model.md` section 4.3) and
+  a test against an analytical case (`tests/test_terrain_features.py`); keep it only if `evaluate` shows a gain.
 - `weather/openmeteo.py` keeps the pure conversion (`weather_from_payload`) apart from the network call (`fetch`),
   so tests run on saved answers (`tests/data/`).
 
