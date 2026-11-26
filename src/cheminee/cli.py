@@ -404,7 +404,7 @@ def evaluate_setup(args):
     if not paths:
         raise SystemExit(f"No IGC file found in {args.igc_dir}")
     models = {"heuristic": HeuristicLift}  # classes and NeuralFactory: picklable for the parallel workers
-    split, validation = {}, None
+    split, validation, key = {}, None, "test_flights" if args.split == "test" else "flights"
     if args.model:
         from .lift.neural import NeuralFactory, load_checkpoint
         from .training.dataset import flights_fingerprint
@@ -412,19 +412,32 @@ def evaluate_setup(args):
         for path in args.model:
             meta = load_checkpoint(path)[1]
             models[path] = NeuralFactory(path)
+            val = meta.get("validation") or {}
+            same_files = val.get("paths_sha256") == flights_fingerprint(paths)
+            if args.split == "test":  # every network must have left the same test flights out of its training
+                if not same_files or not val.get("test_flights"):
+                    raise SystemExit(
+                        f"[evaluate] {path} has no test flights of these IGC files: train it again (cheminee train "
+                        "leaves 15 % of the flights out for the test)"
+                    )
+                if validation is not None and sorted(val["test_flights"]) != sorted(validation):
+                    raise SystemExit(f"[evaluate] {path} was trained with other test flights than the first model")
             if not split:  # the split of the (first) network: same validation flights
                 split = meta.get("config", {})
-                val = meta.get("validation") or {}
-                if val.get("paths_sha256") == flights_fingerprint(paths):
-                    validation = val["flights"]
+                if same_files:
+                    validation = val[key]
                 elif val:
                     print("[evaluate] the IGC files differ from the training ones: rebuilding the split")
+    if args.split == "test" and validation is None:
+        raise SystemExit("[evaluate] --split test needs a network trained with the test split (--model)")
     cfg = EvalConfig(
         val_fraction=split.get("val_fraction", EvalConfig.val_fraction),
         seed=split.get("seed", EvalConfig.seed),
         max_flights=args.max_flights,
         radius_m=args.radius_m,
         reference=args.reference or "heuristic",
+        thermals_per_flight=args.thermals_per_flight,
+        glides_per_flight=args.glides_per_flight,
     )
     return Terrain.from_asc(args.dem), paths, models, cfg, validation
 
@@ -447,6 +460,23 @@ def add_evaluate_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--radius-m", type=float, default=3000.0, help="ranking of a thermal among the ground around")
     sp.add_argument(
         "--reference", help="model the others are compared with, with confidence intervals (default: heuristic)"
+    )
+    sp.add_argument(
+        "--split",
+        choices=("validation", "test"),
+        default="validation",
+        help="flights to score: validation (to compare variants) or test (once, for the final score of the chosen "
+        "network: left out of training and of the model choice)",
+    )
+    sp.add_argument(
+        "--thermals-per-flight",
+        type=int,
+        help="quick evaluation: score N thermals drawn at random in each flight (default: all)",
+    )
+    sp.add_argument(
+        "--glides-per-flight",
+        type=int,
+        help="quick evaluation: score the samples of N low glides drawn at random in each flight (default: all)",
     )
     sp.add_argument(
         "--cache-dir",
@@ -477,7 +507,7 @@ def cmd_train(args) -> None:
     from .igc import find_igc
     from .training import DatasetConfig, TrainConfig, build_dataset, train
     from .training.dataset import flights_fingerprint
-    from .training.train import plot_report, validation_flights
+    from .training.train import plot_report, test_flights, validation_flights
 
     paths = find_igc(args.igc_dir)
     if not paths:
@@ -494,6 +524,7 @@ def cmd_train(args) -> None:
     cfg = TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed)
     validation = dict(  # lets `evaluate` read the validation flights only (indices and a fingerprint, no names)
         flights=sorted(int(k) for k in validation_flights(dataset.group, cfg.val_fraction, cfg.seed)),
+        test_flights=sorted(int(k) for k in test_flights(dataset.group, cfg.val_fraction, cfg.test_fraction, cfg.seed)),
         n_paths=len(paths),
         paths_sha256=flights_fingerprint(paths),
     )

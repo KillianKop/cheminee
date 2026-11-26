@@ -23,7 +23,7 @@ import numpy as np
 from ..config import Params
 from ..domain import Terrain
 from ..lift.features import TERRAIN_REACH_M
-from .dataset import BACKGROUND, THERMAL, DatasetConfig, iter_flights, nearest_weather
+from .dataset import BACKGROUND, GLIDE, THERMAL, DatasetConfig, iter_flights, nearest_weather
 
 
 @dataclass
@@ -40,6 +40,10 @@ class EvalConfig:
     max_flights: int | None = None  # evaluate only the first validation flights (quicker)
     n_boot: int = 1000  # bootstrap resamples of the flights for the confidence intervals
     reference: str = "heuristic"  # model the others are compared with (paired differences)
+    # quick evaluation: per flight, N thermals and the samples of N low glides drawn at random (None: all)
+    thermals_per_flight: int | None = None
+    glides_per_flight: int | None = None
+    glide_gap_s: float = 20.0  # a pause longer than this between low glide samples starts another glide
 
 
 def crop(terrain: Terrain, x0: float, y0: float, x1: float, y1: float) -> Terrain:
@@ -87,9 +91,31 @@ def _needed(win: Terrain, x: np.ndarray, y: np.ndarray, thermals: np.ndarray, ra
     return mask
 
 
-def _tile_boxes(terrain: Terrain, fs, cfg: EvalConfig):
-    """(tile x, tile y, indices of the measured samples in it, window box x0, y0, x1, y1 in metres) of a flight."""
-    keep = np.flatnonzero(fs.kind != BACKGROUND)
+def measured(fs, cfg: EvalConfig, flight: int) -> np.ndarray:
+    """Indices of the samples of a flight that are scored: the thermal and low glide samples (the background is
+    not a measurement), or, for a quick evaluation, all the samples of `thermals_per_flight` thermals and of
+    `glides_per_flight` low glides (runs of glide samples without a pause longer than glide_gap_s) drawn at
+    random. The draw depends on the seed and the flight only: every model is scored on the same samples."""
+    keep = fs.kind != BACKGROUND
+    if cfg.thermals_per_flight is None and cfg.glides_per_flight is None:
+        return np.flatnonzero(keep)
+    rng = np.random.default_rng([cfg.seed, flight])
+    if cfg.thermals_per_flight is not None:
+        ids = np.unique(fs.thermal[fs.kind == THERMAL])
+        chosen = rng.choice(ids, min(len(ids), cfg.thermals_per_flight), replace=False)
+        keep &= (fs.kind != THERMAL) | np.isin(fs.thermal, chosen)
+    if cfg.glides_per_flight is not None:
+        glide = np.flatnonzero(fs.kind == GLIDE)
+        order = glide[np.argsort(fs.t_s[glide], kind="stable")]
+        run = np.concatenate([[0], np.cumsum(np.diff(fs.t_s[order]) > cfg.glide_gap_s)]) if len(order) else order
+        chosen = rng.choice(np.unique(run), min(len(np.unique(run)), cfg.glides_per_flight), replace=False)
+        dropped = order[~np.isin(run, chosen)]
+        keep[dropped] = False
+    return np.flatnonzero(keep)
+
+
+def _tile_boxes(terrain: Terrain, fs, cfg: EvalConfig, keep: np.ndarray):
+    """(indices into `keep` of the scored samples in a tile, window box x0, y0, x1, y1 in metres) of a flight."""
     tx, ty = np.floor(fs.x[keep] / cfg.tile_m), np.floor(fs.y[keep] / cfg.tile_m)
     m = cfg.margin_m if cfg.margin_m is not None else cfg.radius_m + TERRAIN_REACH_M
     size = cfg.tile_m  # evaluate() sets margin_m
@@ -102,8 +128,8 @@ def windows(terrain: Terrain, flights: list, cfg: EvalConfig) -> list[tuple[floa
     """(lon_min, lat_min, lon_max, lat_max, day of year) of every DEM window the evaluation will ask the models
     for: what a model that needs outside data (tiles of a map...) has to fetch beforehand."""
     out = []
-    for _, _, track, fs in flights:
-        for _, (x0, y0, x1, y1) in _tile_boxes(terrain, fs, cfg):
+    for k, _, track, fs in flights:
+        for _, (x0, y0, x1, y1) in _tile_boxes(terrain, fs, cfg, measured(fs, cfg, k)):
             win = crop(terrain, x0, y0, x1, y1)
             lon0, lat0 = win.xy_to_lonlat(0.0, 0.0)
             lon1, lat1 = win.xy_to_lonlat(win.width, win.height)
@@ -111,9 +137,9 @@ def windows(terrain: Terrain, flights: list, cfg: EvalConfig) -> list[tuple[floa
     return out
 
 
-def _flight_task(terrain: Terrain, track, fs, cfg: EvalConfig) -> dict:
+def _flight_task(terrain: Terrain, track, fs, cfg: EvalConfig, flight: int) -> dict:
     """What a worker needs to score one flight: small DEM windows around its tiles and its measured samples."""
-    keep = np.flatnonzero(fs.kind != BACKGROUND)
+    keep = measured(fs, cfg, flight)
     near = nearest_weather(fs, terrain)[keep]
     x, y = fs.x[keep], fs.y[keep]
     bins = np.round(fs.t_s[keep] / 3600.0 / cfg.bin_h) * cfg.bin_h
@@ -124,7 +150,7 @@ def _flight_task(terrain: Terrain, track, fs, cfg: EvalConfig) -> dict:
     first = first[keep]
     lon, lat = terrain.xy_to_lonlat(x, y)
     tiles = []
-    for idx, box in _tile_boxes(terrain, fs, cfg):
+    for idx, box in _tile_boxes(terrain, fs, cfg, keep):
         win = crop(terrain, *box)
         tiles.append(dict(z=win.z, lon0=win.lon0, lat0=win.lat0, cs=win.cell_deg, idx=idx))
     weathers = [q.weather for q in fs.points] if len(fs.points) > 1 else [fs.weather]
@@ -190,6 +216,7 @@ def evaluate(
     (a class such as `HeuristicLift`, or `lift.neural.NeuralFactory`). `validation`: the validation flight
     indices recorded by `train` (only those flights are read); otherwise the split is rebuilt. `prepare`: called
     once with the `windows` of the evaluation before any model is asked for a field (downloads, caches).
+    For the test flights, pass the `test_flights` recorded by `train` as `validation`.
     `cache_dir`: the terrain layers of the networks are computed once over the whole DEM, kept there in a .npy
     file (reused by the next evaluations of the same DEM) and read by every worker (`share_static`)."""
     from .train import validation_flights
@@ -209,12 +236,17 @@ def evaluate(
         chosen = [f for f in flights if f[0] in val][: cfg.max_flights]
         source = f"{len(flights)} usable flights"
     print(
-        f"[evaluate] {len(val)} validation flights (from {source}), {len(chosen)} evaluated, {workers} worker(s) "
+        f"[evaluate] {len(val)} held-out flights (from {source}), {len(chosen)} evaluated, {workers} worker(s) "
         f"({time.perf_counter() - t0:.0f} s to read the flights)"
     )
     if prepare is not None:
         prepare(windows(terrain, chosen, cfg))
-    tasks = (_flight_task(terrain, track, fs, cfg) for _, _, track, fs in chosen)
+    if cfg.thermals_per_flight is not None or cfg.glides_per_flight is not None:
+        print(
+            f"[evaluate] quick: {cfg.thermals_per_flight or 'all'} thermals and "
+            f"{cfg.glides_per_flight or 'all'} low glides per flight"
+        )
+    tasks = (_flight_task(terrain, track, fs, cfg, k) for k, _, track, fs in chosen)
     pred = {name: [] for name in models}
     ranks = {name: [] for name in models}  # one array per flight, the same thermals in the same order per model
     targets, weights = [], []
@@ -339,11 +371,14 @@ def _scores(p: np.ndarray, y: np.ndarray, w: np.ndarray, ranks: np.ndarray, top_
 
 def print_scores(result: dict) -> None:
     top = int(round(100 * result["top_fraction"]))
-    print(f"[evaluate] {result['n_flights']} validation flights, {result['n_samples']} thermal and low glide samples")
-    print(f"{'model':<28}{'Pearson r':>10}{'MAE':>8}{'BCE':>8}{'thermal rank':>14}{f'top {top} %':>10}{'thermals':>10}")
+    print(f"[evaluate] {result['n_flights']} held-out flights, {result['n_samples']} thermal and low glide samples")
+    w = max([28] + [len(name) + 2 for name in result["scores"]])
+    print(
+        f"{'model':<{w}}{'Pearson r':>10}{'MAE':>8}{'BCE':>8}{'thermal rank':>14}{f'top {top} %':>10}{'thermals':>10}"
+    )
     for name, s in result["scores"].items():
         print(
-            f"{name:<28}{s['pearson']:>10.3f}{s['mae']:>8.3f}{s['bce']:>8.4f}"
+            f"{name:<{w}}{s['pearson']:>10.3f}{s['mae']:>8.3f}{s['bce']:>8.4f}"
             f"{s['rank_percentile']:>14.3f}{s['top_hit']:>10.1%}{s['n_thermals']:>10d}"
         )
     ci = {n: s for n, s in result["scores"].items() if "rank_ci" in s}
@@ -354,7 +389,7 @@ def print_scores(result: dict) -> None:
             lo, hi = s["rank_diff_ci"]
             verdict = "" if name == ref else "better" if lo > 0 else "worse" if hi < 0 else "not significant"
             print(
-                f"{name:<28}rank [{s['rank_ci'][0]:.3f}, {s['rank_ci'][1]:.3f}]  top [{s['top_ci'][0]:.1%}, "
+                f"{name:<{w}}rank [{s['rank_ci'][0]:.3f}, {s['rank_ci'][1]:.3f}]  top [{s['top_ci'][0]:.1%}, "
                 f"{s['top_ci'][1]:.1%}]  diff {s['rank_diff']:+.3f} [{lo:+.3f}, {hi:+.3f}] {verdict}"
             )
     print(

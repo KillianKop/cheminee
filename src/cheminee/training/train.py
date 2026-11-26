@@ -19,7 +19,8 @@ class TrainConfig:
     lr: float = 2e-3
     weight_decay: float = 1e-5
     hidden: tuple[int, ...] = (64, 64, 32)
-    val_fraction: float = 0.15  # fraction of FLIGHTS held out for validation
+    val_fraction: float = 0.15  # fraction of FLIGHTS held out for validation (early stopping, model choice)
+    test_fraction: float = 0.15  # fraction of FLIGHTS never used: the unbiased score of the chosen model
     patience: int = 8  # early stopping (epochs without validation improvement)
     seed: int = 0
 
@@ -44,10 +45,23 @@ def thermal_auc(score: np.ndarray, kind: np.ndarray) -> float:
     return float((ranks.sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
 
 
-def split_by_flight(ds: ThermalDataset, val_fraction: float, seed: int):
-    """Split samples so that a flight is entirely in train or in validation."""
+def test_flights(flights, val_fraction: float, test_fraction: float, seed: int) -> np.ndarray:
+    """Flight indices held out for the final test: drawn after the validation flights (which stay the ones of
+    `validation_flights`), among the other usable flights. Empty if test_fraction is 0."""
+    rng = np.random.default_rng(seed)
+    flights = np.unique(np.asarray(flights))
+    val = rng.choice(flights, max(1, int(round(val_fraction * len(flights)))), replace=False)
+    if test_fraction <= 0:
+        return np.empty(0, dtype=flights.dtype)
+    rest = np.setdiff1d(flights, val)
+    return rng.choice(rest, min(len(rest), max(1, int(round(test_fraction * len(flights))))), replace=False)
+
+
+def split_by_flight(ds: ThermalDataset, val_fraction: float, seed: int, test_fraction: float = 0.0):
+    """Split samples so that a flight is entirely in train, in validation or in test (left out of both)."""
     val = np.isin(ds.group, validation_flights(ds.group, val_fraction, seed))
-    return ~val, val
+    test = np.isin(ds.group, test_flights(ds.group, val_fraction, test_fraction, seed))
+    return ~val & ~test, val
 
 
 def train(
@@ -56,7 +70,7 @@ def train(
     """Train a ThermalNet. Returns (model, history dict)."""
     cfg = cfg or TrainConfig()
     torch.manual_seed(cfg.seed)
-    tr, va = split_by_flight(ds, cfg.val_fraction, cfg.seed)
+    tr, va = split_by_flight(ds, cfg.val_fraction, cfg.seed, cfg.test_fraction)
     X, y, w = (torch.from_numpy(a) for a in (ds.X, ds.y, ds.w))
 
     model = ThermalNet(ds.X.shape[1], cfg.hidden, ds.feature_names)
@@ -76,7 +90,9 @@ def train(
     history = {"train_loss": [], "val_loss": [], "val_auc": []}
     best, best_state, stale = np.inf, None, 0
     print(
-        f"[train] {len(tr_idx)} train / {len(va_idx)} validation samples, "
+        f"[train] {len(tr_idx)} train / {len(va_idx)} validation samples "
+        f"({len(np.unique(ds.group[tr]))} / {len(np.unique(ds.group[va]))} flights, "
+        f"{len(test_flights(ds.group, cfg.val_fraction, cfg.test_fraction, cfg.seed))} test flights left out), "
         f"{sum(p.numel() for p in model.parameters())} parameters"
     )
     for epoch in range(cfg.epochs):

@@ -277,3 +277,57 @@ def test_evaluate_shares_the_terrain_layers(terrain, igc_dir, tmp_path, capsys):
     again = evaluate(terrain, paths, {"net": NeuralFactory(ckpt)}, cfg, cache_dir=cache, workers=2)["scores"]["net"]
     assert "terrain layers read from" in capsys.readouterr().out
     assert same_scores(first, again)
+
+
+def test_three_way_split_by_flight():
+    """Validation flights stay those of `validation_flights`; the test flights are other flights; training
+    uses neither."""
+    from cheminee.training.dataset import ThermalDataset
+    from cheminee.training.train import split_by_flight, test_flights, validation_flights
+
+    flights = np.arange(100)
+    val = set(validation_flights(flights, 0.15, 0).tolist())
+    test = set(test_flights(flights, 0.15, 0.15, 0).tolist())
+    assert len(val) == 15 and len(test) == 15 and not val & test
+    assert len(test_flights(flights, 0.15, 0.0, 0)) == 0
+    group = np.repeat(flights, 3)
+    ds = ThermalDataset(np.zeros((300, 1), np.float32), np.zeros(300), np.ones(300), group)
+    tr, va = split_by_flight(ds, 0.15, 0, 0.15)
+    assert set(group[va]) == val and not set(group[tr]) & (val | test) and len(set(group[tr])) == 70
+
+
+def test_quick_evaluation_draws_thermals_and_glides(terrain, igc_dir):
+    """`thermals_per_flight` / `glides_per_flight` score whole thermals and whole low glides drawn at random,
+    the same for every call."""
+    from cheminee.training.dataset import GLIDE, THERMAL, DatasetConfig, iter_flights
+    from cheminee.training.evaluate import EvalConfig, measured
+
+    flights = list(iter_flights(terrain, sorted(igc_dir.glob("*.igc")), DatasetConfig()))
+    cfg = EvalConfig(thermals_per_flight=2, glides_per_flight=1)
+    for k, _, _, fs in flights:
+        keep = measured(fs, cfg, k)
+        assert np.array_equal(keep, measured(fs, cfg, k))
+        thermals = np.unique(fs.thermal[keep][fs.kind[keep] == THERMAL])
+        assert len(thermals) == min(2, len(np.unique(fs.thermal[fs.kind == THERMAL])))
+        for t in thermals:  # every sample of a drawn thermal is kept
+            assert np.sum(fs.thermal[keep] == t) == np.sum(fs.thermal == t)
+        glide_t = np.sort(fs.t_s[keep][fs.kind[keep] == GLIDE])
+        assert np.all(np.diff(glide_t) <= cfg.glide_gap_s)  # one low glide, without a pause
+    full = measured(flights[0][3], EvalConfig(), flights[0][0])
+    assert len(full) == np.sum(flights[0][3].kind != 2)
+
+
+def test_test_split_needs_networks_trained_with_it(igc_dir, tmp_path):
+    import argparse
+
+    from cheminee.cli import evaluate_setup
+    from cheminee.lift.neural import ThermalNet, save_checkpoint
+
+    ckpt = str(tmp_path / "old.pt")
+    save_checkpoint(ckpt, ThermalNet(len(ft.BASE_FEATURES)), (64, 64, 32), {"validation": {"flights": [1]}})
+    args = argparse.Namespace(
+        igc_dir=str(igc_dir), model=[ckpt], split="test", max_flights=None, radius_m=3000.0, reference=None,
+        thermals_per_flight=None, glides_per_flight=None, dem="unused.asc",
+    )  # fmt: skip
+    with pytest.raises(SystemExit, match="no test flights"):
+        evaluate_setup(args)

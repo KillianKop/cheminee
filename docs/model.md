@@ -195,8 +195,18 @@ cell up to 10 cells, then at distances growing by 6 %; beyond the edge of the DE
 ### 4.4 Network and training (`training/train.py`)
 
 Multilayer perceptron (25 inputs by default) → 64 → 64 → 32 → 1, SiLU activations, sigmoid output. Standardised
-inputs, weighted binary cross-entropy with continuous targets, AdamW, early stopping. 15 % of the **flights**
-(not of the points) are held out for validation.
+inputs, weighted binary cross-entropy with continuous targets, AdamW, early stopping. The **flights** (not the
+points: the samples of a flight share its day and its pilot) are split in three:
+
+| Set | Flights | Used for |
+|---|---|---|
+| Training | 70 % | the network learns on them |
+| Validation | 15 % | early stopping, and comparing variants (weights, features) |
+| Test | 15 % | nothing until the model is chosen: scored once, for an unbiased result (`evaluate --split test`) |
+
+The checkpoint records the validation and test flight indices (`meta.validation`). Choosing among variants on
+the validation flights makes the winner's validation score a little optimistic; the test flights, never used
+to choose, are not.
 
 ### 4.5 Evaluation (`training/evaluate.py`)
 
@@ -219,6 +229,27 @@ pseudo-absences are left out: only the thermal and low glide samples, which are 
   thermal rank with a reference model (`--reference`, the analytical model by default) is paired: both models
   are scored on the same resampled flights. A difference whose interval does not contain 0 is reported as
   significant.
+- Quick evaluation, to compare many variants: `--thermals-per-flight N` scores N thermals drawn at random in
+  each flight and `--glides-per-flight N` the samples of N low glides (runs of glide samples without a pause
+  longer than 20 s), drawn at random too. The draw depends on the seed and the flight only, so every model is
+  scored on the same samples, and the intervals are still by flight. Many flights with a few thermals each
+  beat a few flights with many: the thermals of a flight are not independent. The full evaluation (the
+  default) stays the reference for the final score.
+
+Result on the 177 test flights (4031 thermals; networks trained on 825 flights with
+`--background near-track --background-ratio 2 --background-weight 1 --glide-weight 0.3`, the test flights
+scored once, after the choice of the inputs):
+
+| Model | Thermal rank [95 % CI] | Top 10 % [95 % CI] | Difference with the 21 first features |
+|---|---|---|---|
+| Analytical model | 0.787 [0.774, 0.801] | 46.5 % [43.6, 49.4] | -0.062 [-0.068, -0.057] |
+| Network, 21 first features | 0.850 [0.838, 0.862] | 61.8 % [58.9, 64.6] | reference |
+| Network, default features (+ landform) | 0.866 [0.854, 0.877] | 64.8 % [62.3, 67.4] | +0.016 [+0.012, +0.020] |
+
+The quick evaluation of the validation flights (5 thermals and 3 low glides per flight, 3 minutes instead of
+about 15) gave the same ranking and +0.017 [+0.010, +0.025]. These tracks come from one region:
+the scores say how well the network ranks the ground around real thermals there, not that it is safe
+to fly by.
 
 #### References
 

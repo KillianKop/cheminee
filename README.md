@@ -251,6 +251,14 @@ validation flights on a 150 km DEM. The terrain layers of the whole DEM are comp
 comes with a 95 % confidence interval (bootstrap over the flights), and `--reference MODEL` says whether a
 model is significantly better than another.
 
+`train` leaves 15 % of the flights for validation and 15 % for a final test, out of the training. Compare
+variants on the validation flights, quickly if there are many, then score the chosen network once on the test:
+
+```bash
+cheminee evaluate $DEM data/igc --model A.pt --model B.pt --thermals-per-flight 5 --glides-per-flight 3
+cheminee evaluate $DEM data/igc --model models/local/thermal_net.pt --split test     # once, full
+```
+
 Each `flight.igc` can come with a `flight.weather.json`. `fetch-weather` takes the weather at three points of
 the flight: the turnpoints of a triangle, or the takeoff, the middle and the farthest point of a straight or
 out-and-return cross. Each thermal of the flight is then learnt with the weather of the nearest point. The

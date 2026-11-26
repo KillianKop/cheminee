@@ -8,6 +8,11 @@ The flight package has its own version number (`version` in the JSON, see [docs/
 
 ### Added
 
+- Test flights: `train` leaves 15 % of the flights out of training and validation (`TrainConfig.test_fraction`,
+  `meta.validation.test_flights`); `evaluate --split test` scores them, and refuses networks trained without
+  the same test flights. The validation flights are unchanged.
+- Quick evaluation: `evaluate --thermals-per-flight N --glides-per-flight N` scores whole thermals and whole low
+  glides drawn at random in each flight, the same for every model (`training.evaluate.measured`).
 - Eight terrain features with a published definition (`lift/features.py`, references in docs/model.md 4.3):
   disc TPI at 300 m and 2 km (Weiss 2001; De Reu et al. 2013), profile and plan curvature (Shary 1995;
   Florinsky 1998), sky view factor (Zakšek et al. 2011), cast shadows from horizon angles (Dozier & Frew 1990),
