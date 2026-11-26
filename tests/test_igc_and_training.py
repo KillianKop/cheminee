@@ -331,3 +331,57 @@ def test_test_split_needs_networks_trained_with_it(igc_dir, tmp_path):
     )  # fmt: skip
     with pytest.raises(SystemExit, match="no test flights"):
         evaluate_setup(args)
+
+
+def test_spatial_folds_and_buffer():
+    """Folds hold about as many thermals; the buffer keeps out of training every point within buffer_m of a
+    held-out block (a square buffer, so a little more than the round one)."""
+    from cheminee.training.spatial import SpatialConfig, assign_folds, in_fold, near_fold
+
+    cfg = SpatialConfig(block_m=10000.0, n_folds=2, buffer_m=1000.0)
+    rng = np.random.default_rng(0)
+    x, y = rng.uniform(0, 40000, 2000), rng.uniform(0, 20000, 2000)  # 4 x 2 blocks
+    folds = assign_folds(x, y, cfg)
+    assert len(folds) == 8 and set(folds.values()) == {0, 1}
+    counts = [int(in_fold(x, y, folds, k, cfg.block_m).sum()) for k in (0, 1)]
+    assert abs(counts[0] - counts[1]) < 0.2 * len(x)
+
+    hand = {(0, 0): 0, (1, 0): 1, (0, 1): 1, (1, 1): 1}  # fold 0 = the south-west block only
+    px = np.array([5000.0, 10500.0, 11500.0, 10700.0, 12000.0])
+    py = np.array([5000.0, 5000.0, 5000.0, 10700.0, 15000.0])
+    assert in_fold(px, py, hand, 0, cfg.block_m).tolist() == [True, False, False, False, False]
+    # inside; 500 m east of the block; 1500 m east; 990 m from its corner; far away
+    assert near_fold(px, py, hand, 0, cfg).tolist() == [True, True, False, True, False]
+
+
+def test_feature_spec_adds_and_removes():
+    from cheminee.cli import _feature_list
+
+    assert _feature_list("default,-z_km") == tuple(n for n in ft.DEFAULT_FEATURES if n != "z_km")
+    assert _feature_list("base,sunlit_now") == ft.BASE_FEATURES + ("sunlit_now",)
+    with pytest.raises(ValueError, match="unknown features"):
+        _feature_list("default,-nope")
+
+
+def test_spatial_cross_validation_scores_each_held_out_sample_once(terrain, igc_dir, tmp_path):
+    from cheminee.lift import features as feats
+    from cheminee.training import DatasetConfig, TrainConfig
+    from cheminee.training.evaluate import EvalConfig
+    from cheminee.training.spatial import SpatialConfig, in_fold, spatial_cv
+
+    paths = sorted(igc_dir.glob("*.igc"))
+    cfg = SpatialConfig(block_m=2500.0, n_folds=2, buffer_m=300.0)
+    res = spatial_cv(
+        terrain, paths, {"net": feats.BASE_FEATURES}, DatasetConfig(), TrainConfig(epochs=2),
+        EvalConfig(tile_m=3000.0, margin_m=1000.0), cfg, str(tmp_path / "cv"),
+    )  # fmt: skip
+    assert len(res["folds"]) == 2 and set(res["scores"]) == {"heuristic", "net"}
+    ds = build_dataset(terrain, paths)
+    measured = ds.kind != 2
+    from cheminee.training.spatial import assign_folds
+
+    folds = assign_folds(ds.x_m[ds.kind == 0], ds.y_m[ds.kind == 0], cfg)
+    held = sum(int((in_fold(ds.x_m, ds.y_m, folds, k, cfg.block_m) & measured).sum()) for k in range(2))
+    assert res["n_samples"] == held  # every held-out measured sample scored once
+    assert res["scores"]["heuristic"]["rank_ci"][0] <= res["scores"]["heuristic"]["rank_percentile"]
+    assert (tmp_path / "cv" / "fold0_net.pt").exists() and (tmp_path / "cv" / "fold1_net.pt").exists()

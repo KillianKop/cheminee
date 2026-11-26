@@ -137,7 +137,7 @@ def train(
         val_target=y_val,
         val_weight=w_val,
         best_val_loss=float(best),
-        val_pearson=float(np.corrcoef(pred, y_val)[0, 1]),
+        val_pearson=float(np.corrcoef(pred, y_val)[0, 1]) if np.std(pred) > 0 and np.std(y_val) > 0 else float("nan"),
         val_mae=float(np.average(np.abs(pred - y_val), weights=w_val)),
         val_thermal_auc=thermal_auc(pred, va_kind),
     )

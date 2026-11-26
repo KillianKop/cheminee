@@ -493,11 +493,63 @@ def add_evaluate_args(sp: argparse.ArgumentParser) -> None:
 
 
 def _feature_list(spec: str) -> tuple[str, ...]:
-    """`default`, `base` (the 21 first features), `all`, or names separated by commas."""
+    """Feature names from `default`, `base` (the 21 first features), `all` or names, separated by commas;
+    `-name` removes one: `default,-z_km`."""
     from .lift import features as ft
 
     named = {"default": ft.DEFAULT_FEATURES, "base": ft.BASE_FEATURES, "all": ft.FEATURE_NAMES}
-    return named[spec] if spec in named else ft.check_names(n.strip() for n in spec.split(",") if n.strip())
+    names: list[str] = []
+    for token in (t.strip() for t in spec.split(",") if t.strip()):
+        if token.startswith("-"):
+            ft.check_names([token[1:]])
+            names = [n for n in names if n != token[1:]]
+        else:
+            names += [n for n in (named[token] if token in named else ft.check_names([token])) if n not in names]
+    if not names:
+        raise SystemExit(f"--features {spec!r}: no feature left")
+    return tuple(names)
+
+
+def _dataset_config(args):
+    from .training import DatasetConfig
+
+    return DatasetConfig(
+        background=args.background.replace("-", "_"),
+        bg_radius_m=args.background_radius_m,
+        bg_weight=args.background_weight,
+        bg_ratio=args.background_ratio,
+        glide_weight=args.glide_weight,
+        features=_feature_list(args.features) if isinstance(args.features, str) else None,
+    )
+
+
+def cmd_spatial_cv(args) -> None:
+    """Spatial cross-validation of networks: trained without whole areas of the map, scored on them."""
+    from .domain import Terrain
+    from .igc import find_igc
+    from .training import TrainConfig
+    from .training.evaluate import EvalConfig
+    from .training.spatial import SpatialConfig, print_pooled, spatial_cv
+
+    paths = find_igc(args.igc_dir)
+    if not paths:
+        raise SystemExit(f"No IGC file found in {args.igc_dir}")
+    variants = {}
+    for spec in args.features or ["default"]:
+        name = spec.replace(",", "_").replace("-", "no_")
+        variants[name] = _feature_list(spec)
+    eval_cfg = EvalConfig(
+        radius_m=args.radius_m, thermals_per_flight=args.thermals_per_flight, glides_per_flight=args.glides_per_flight
+    )
+    cfg = SpatialConfig(
+        block_m=args.block_km * 1000, n_folds=args.folds, buffer_m=args.buffer_km * 1000, seed=args.seed
+    )
+    result = spatial_cv(
+        Terrain.from_asc(args.dem), paths, variants, _dataset_config(args),
+        TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed), eval_cfg, cfg, args.out_dir, args.workers,
+        args.cache_dir,
+    )  # fmt: skip
+    print_pooled(result, eval_cfg)
 
 
 def cmd_train(args) -> None:
@@ -505,21 +557,14 @@ def cmd_train(args) -> None:
 
     from .domain import Terrain
     from .igc import find_igc
-    from .training import DatasetConfig, TrainConfig, build_dataset, train
+    from .training import TrainConfig, build_dataset, train
     from .training.dataset import flights_fingerprint
     from .training.train import plot_report, test_flights, validation_flights
 
     paths = find_igc(args.igc_dir)
     if not paths:
         raise SystemExit(f"No IGC file found in {args.igc_dir}")
-    data_cfg = DatasetConfig(
-        background=args.background.replace("-", "_"),
-        bg_radius_m=args.background_radius_m,
-        bg_weight=args.background_weight,
-        bg_ratio=args.background_ratio,
-        glide_weight=args.glide_weight,
-        features=_feature_list(args.features),
-    )
+    data_cfg = _dataset_config(args)
     dataset = build_dataset(Terrain.from_asc(args.dem), paths, data_cfg)
     cfg = TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed)
     validation = dict(  # lets `evaluate` read the validation flights only (indices and a fingerprint, no names)
@@ -531,6 +576,28 @@ def cmd_train(args) -> None:
     _, history = train(dataset, cfg, args.out, extra_meta={"dataset": asdict(data_cfg), "validation": validation})
     if args.report:
         plot_report(history, args.report)
+
+
+def _add_dataset_args(sp: argparse.ArgumentParser) -> None:
+    """Options of the training samples, shared by `train` and `spatial-cv`."""
+    sp.add_argument(
+        "--background",
+        choices=("map", "near-track"),
+        default="map",
+        help="where the 'no thermal here' samples are drawn: anywhere on the DEM (map), or around the pilot, away "
+        "from the thermals of the flight (near-track: learns to tell a thermal from the ground around it)",
+    )
+    sp.add_argument("--background-radius-m", type=float, default=3000.0, help="radius of the near-track samples")
+    sp.add_argument(
+        "--background-weight", type=float, default=0.03, help="weight of a background sample (a thermal sample: 1)"
+    )
+    sp.add_argument("--background-ratio", type=float, default=0.5, help="background samples drawn per thermal sample")
+    sp.add_argument(
+        "--glide-weight",
+        type=float,
+        default=1.0,
+        help="weight of a low glide sample (a thermal sample: 1); glides outnumber thermals ~15 to 1",
+    )
 
 
 def main(argv=None) -> None:
@@ -604,30 +671,37 @@ def main(argv=None) -> None:
     sp.add_argument("--lr", type=float, default=2e-3)
     sp.add_argument("--seed", type=int, default=0)
     sp.add_argument("--report", help="save a training report figure (PNG)")
-    sp.add_argument(
-        "--background",
-        choices=("map", "near-track"),
-        default="map",
-        help="where the 'no thermal here' samples are drawn: anywhere on the DEM (map), or around the pilot, away "
-        "from the thermals of the flight (near-track: learns to tell a thermal from the ground around it)",
-    )
-    sp.add_argument("--background-radius-m", type=float, default=3000.0, help="radius of the near-track samples")
-    sp.add_argument(
-        "--background-weight", type=float, default=0.03, help="weight of a background sample (a thermal sample: 1)"
-    )
-    sp.add_argument("--background-ratio", type=float, default=0.5, help="background samples drawn per thermal sample")
-    sp.add_argument(
-        "--glide-weight",
-        type=float,
-        default=1.0,
-        help="weight of a low glide sample (a thermal sample: 1); glides outnumber thermals ~15 to 1",
-    )
+    _add_dataset_args(sp)
     sp.add_argument(
         "--features",
         default="default",
-        help="network inputs: default (21 base + 4 landform features), base, all, or names separated by commas",
+        help="network inputs: default (21 base + 4 landform features), base, all, names separated by commas, "
+        "and -name to remove one (default,-z_km)",
     )
     sp.set_defaults(func=cmd_train)
+
+    sp = sub.add_parser(
+        "spatial-cv", help="train networks without whole areas of the map and score them there (unknown ground)"
+    )
+    sp.add_argument("dem")
+    sp.add_argument("igc_dir")
+    sp.add_argument("--block-km", type=float, default=30.0, help="side of the held-out squares")
+    sp.add_argument("--folds", type=int, default=5)
+    sp.add_argument("--buffer-km", type=float, default=3.0, help="no training sample this close to a held-out block")
+    sp.add_argument(
+        "--features", action="append", help="feature set of a variant, as for train (repeat to compare several)"
+    )
+    sp.add_argument("--epochs", type=int, default=40)
+    sp.add_argument("--lr", type=float, default=2e-3)
+    sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--out-dir", default=os.path.join("models", "local", "spatial_cv"))
+    sp.add_argument("--radius-m", type=float, default=3000.0, help="ranking of a thermal among the ground around")
+    sp.add_argument("--thermals-per-flight", type=int, help="quick: N thermals drawn per flight in each fold")
+    sp.add_argument("--glides-per-flight", type=int, help="quick: N low glides drawn per flight in each fold")
+    sp.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // 4))
+    sp.add_argument("--cache-dir", default=os.path.join("data", "cache"))
+    _add_dataset_args(sp)
+    sp.set_defaults(func=cmd_spatial_cv)
 
     sp = sub.add_parser(
         "evaluate", help="compare the analytical lift model and trained networks on the validation flights"

@@ -74,6 +74,8 @@ class ThermalDataset:
     group: np.ndarray  # (n,) flight index (used to split train / validation by flight)
     kind: np.ndarray | None = None  # (n,) THERMAL, GLIDE or BACKGROUND
     feature_names: tuple[str, ...] = ft.DEFAULT_FEATURES  # columns of X
+    x_m: np.ndarray | None = None  # (n,) position of the samples, local frame of the DEM
+    y_m: np.ndarray | None = None
 
     def __len__(self) -> int:
         return len(self.y)
@@ -229,8 +231,9 @@ def samples_from_track(
     thermal_cfg: ThermalConfig | None = None,
     weather: Weather | list[WeatherPoint] | None = None,
 ):
-    """Return (X, y, w, kind) for one flight, or None if it has no usable thermal on the DEM. `weather` may be the
-    weather at a few points of the flight: each sample then takes the weather of the nearest point."""
+    """Return (X, y, w, kind, x, y position) for one flight, or None if it has no usable thermal on the DEM.
+    `weather` may be the weather at a few points of the flight: each sample then takes the weather of the nearest
+    point."""
     fs = flight_samples(track, terrain, cfg, rng, thermal_cfg, weather)
     if fs is None:
         return None
@@ -247,7 +250,7 @@ def samples_from_track(
                 X[m] = ft.assemble(static[m], track.day_of_year, hours[m], lat, lon, q.weather, names)
     else:
         X = ft.assemble(static, track.day_of_year, hours, lat, lon, fs.weather, names)
-    return X, fs.target, fs.weight, fs.kind
+    return X, fs.target, fs.weight, fs.kind, fs.x, fs.y
 
 
 def flights_fingerprint(igc_paths: list) -> str:
@@ -289,7 +292,7 @@ def build_dataset(terrain: Terrain, igc_paths: list, cfg: DatasetConfig | None =
     t0 = time.perf_counter()
     stack = ft.static_stack(terrain, cfg.feature_names)
     print(f"[dataset] {len(stack)} terrain layers over the DEM in {time.perf_counter() - t0:.0f} s")
-    Xs, ys, ws, gs, ks = [], [], [], [], []
+    Xs, ys, ws, gs, ks, pxs, pys = [], [], [], [], [], [], []
 
     def sample(track, rng, weather):
         return samples_from_track(track, terrain, stack, cfg, rng, weather=weather)
@@ -306,10 +309,19 @@ def build_dataset(terrain: Terrain, igc_paths: list, cfg: DatasetConfig | None =
         ws.append(res[2])
         gs.append(np.full(len(res[1]), k))
         ks.append(res[3])
+        pxs.append(res[4])
+        pys.append(res[5])
     if not Xs:
         raise ValueError("No usable flight: check that the IGC tracks overlap the DEM.")
     ds = ThermalDataset(
-        np.vstack(Xs), np.concatenate(ys), np.concatenate(ws), np.concatenate(gs), np.concatenate(ks), cfg.feature_names
+        np.vstack(Xs),
+        np.concatenate(ys),
+        np.concatenate(ws),
+        np.concatenate(gs),
+        np.concatenate(ks),
+        cfg.feature_names,
+        np.concatenate(pxs),
+        np.concatenate(pys),
     )
     print(
         f"[dataset] {len(Xs)} flights ({skipped} skipped, {n_sidecar} with a weather file), {len(ds)} samples, "

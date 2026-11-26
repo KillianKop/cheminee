@@ -259,6 +259,15 @@ cheminee evaluate $DEM data/igc --model A.pt --model B.pt --thermals-per-flight 
 cheminee evaluate $DEM data/igc --model models/local/thermal_net.pt --split test     # once, full
 ```
 
+Will the network do as well where it was not trained? `spatial-cv` trains it without whole 30 km squares of
+the map and scores it there (docs/model.md, section 4.6); `--features` repeated compares feature sets:
+
+```bash
+cheminee spatial-cv $DEM data/igc --features default --features default,-z_km \
+  --background near-track --background-ratio 2 --background-weight 1 --glide-weight 0.3 \
+  --thermals-per-flight 5 --glides-per-flight 3
+```
+
 Each `flight.igc` can come with a `flight.weather.json`. `fetch-weather` takes the weather at three points of
 the flight: the turnpoints of a triangle, or the takeoff, the middle and the farthest point of a straight or
 out-and-return cross. Each thermal of the flight is then learnt with the weather of the nearest point. The

@@ -272,6 +272,50 @@ to fly by.
 - Zevenbergen, L. W. & Thorne, C. R. (1987). Quantitative analysis of land surface topography. *Earth Surface
   Processes and Landforms* 12(1), 47-56.
 
+### 4.6 Unknown ground: spatial cross-validation (`training/spatial.py`)
+
+The test flights of section 4.5 are drawn at random: they fly the same spots as the training flights, and a
+network can score well there by knowing the spots of the region (as the kk7 climatology does) rather than by
+understanding the terrain. `cheminee spatial-cv` measures what to expect over ground the network has never
+seen, following Roberts et al. (2017):
+
+1. The DEM is cut in squares of 30 km (`--block-km`), larger than a flying site, so a held-out square holds
+   out whole massifs. The squares holding thermals are put in 5 folds (`--folds`) with about the same number
+   of thermal samples (largest squares first, each into the lightest fold).
+2. For each fold, the networks are trained without any sample inside its squares or within 3 km of them
+   (`--buffer-km`, the radius of the ranking disc: no training thermal shares the ground around a scored one).
+3. They are scored on the thermals and low glides inside its squares only, with the analytical model on the
+   same samples. Every flight that crosses the squares contributes its samples there.
+4. The folds are pooled: every held-out sample is scored once, by networks that never saw its area. The
+   confidence intervals resample the (fold, flight) pairs.
+
+Several feature sets can be compared on the same folds (`--features` repeated, `-name` removes a feature):
+`default,-z_km`, for instance, tells whether the absolute altitude, the most regional input, helps or hurts
+over unknown ground.
+
+Result on the 150 km DEM of the training tracks (23 squares with thermals, 5 folds, quick evaluation: 5
+thermals and 3 low glides per flight in each fold, 11740 thermals pooled; one square holds 46 % of the thermal
+samples, the main flying site, and is a fold alone: the networks of that fold never saw it):
+
+| Model | Thermal rank [95 % CI] | Top 10 % [95 % CI] | Difference with the analytical model |
+|---|---|---|---|
+| Analytical model | 0.781 [0.776, 0.786] | 44.7 % [43.7, 45.8] | reference |
+| Network, default features | 0.837 [0.832, 0.842] | 53.1 % [52.0, 54.2] | +0.056 [+0.052, +0.060] |
+| Network, default features without `z_km` | 0.842 [0.838, 0.847] | 56.6 % [55.5, 57.7] | +0.061 [+0.058, +0.065] |
+
+- Over unknown ground the network keeps most of its lead: +0.056 over the analytical model, against +0.079
+  on the random test flights (0.866 vs 0.787). The 0.03 it loses was knowledge of the spots.
+- On the main site, held out, it scores 0.875: as well as networks that had trained on it.
+- Without the absolute altitude it transfers better: +0.005 [+0.004, +0.007] in thermal rank and +3.5 points
+  in top 10 %, and better in 4 folds out of 5. In one fold the network with `z_km` put fewer thermals in its
+  top 10 % than the analytical model (37 % vs 39 %): it had learnt the altitude of the thermals of the other
+  areas.
+- These squares are parts of one region, under one climate: another mountain range
+  may still be harder.
+
+Reference: Roberts, D. R. et al. (2017). Cross-validation strategies for data with temporal, spatial,
+hierarchical, or phylogenetic structure. *Ecography* 40(8), 913-929.
+
 ## 5. Planner (`planning/planner.py`)
 
 ### 5.1 Nodes and hourly slots

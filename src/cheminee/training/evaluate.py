@@ -44,6 +44,7 @@ class EvalConfig:
     thermals_per_flight: int | None = None
     glides_per_flight: int | None = None
     glide_gap_s: float = 20.0  # a pause longer than this between low glide samples starts another glide
+    keep_xy: Callable | None = None  # (x, y) -> bool mask: score the samples of an area only (spatial validation)
 
 
 def crop(terrain: Terrain, x0: float, y0: float, x1: float, y1: float) -> Terrain:
@@ -97,15 +98,17 @@ def measured(fs, cfg: EvalConfig, flight: int) -> np.ndarray:
     `glides_per_flight` low glides (runs of glide samples without a pause longer than glide_gap_s) drawn at
     random. The draw depends on the seed and the flight only: every model is scored on the same samples."""
     keep = fs.kind != BACKGROUND
+    if cfg.keep_xy is not None:
+        keep &= np.asarray(cfg.keep_xy(fs.x, fs.y), dtype=bool)
     if cfg.thermals_per_flight is None and cfg.glides_per_flight is None:
         return np.flatnonzero(keep)
     rng = np.random.default_rng([cfg.seed, flight])
     if cfg.thermals_per_flight is not None:
-        ids = np.unique(fs.thermal[fs.kind == THERMAL])
+        ids = np.unique(fs.thermal[keep & (fs.kind == THERMAL)])
         chosen = rng.choice(ids, min(len(ids), cfg.thermals_per_flight), replace=False)
         keep &= (fs.kind != THERMAL) | np.isin(fs.thermal, chosen)
     if cfg.glides_per_flight is not None:
-        glide = np.flatnonzero(fs.kind == GLIDE)
+        glide = np.flatnonzero(keep & (fs.kind == GLIDE))
         order = glide[np.argsort(fs.t_s[glide], kind="stable")]
         run = np.concatenate([[0], np.cumsum(np.diff(fs.t_s[order]) > cfg.glide_gap_s)]) if len(order) else order
         chosen = rng.choice(np.unique(run), min(len(np.unique(run)), cfg.glides_per_flight), replace=False)
@@ -292,7 +295,10 @@ def evaluate(
     const = np.full(len(y), float(np.average(y, weights=w)))
     scores["constant (mean target)"] = _scores(const, y, w, np.full(1, 0.5), cfg.top_fraction)
     scores["constant (mean target)"].update(rank_percentile=0.5, top_hit=cfg.top_fraction, n_thermals=0)
-    return dict(scores=scores, n_samples=int(len(y)), n_flights=len(chosen), top_fraction=cfg.top_fraction)
+    return dict(
+        scores=scores, n_samples=int(len(y)), n_flights=len(chosen), top_fraction=cfg.top_fraction,
+        pred={name: np.concatenate(pred[name]) for name in models}, target=y, weight=w, ranks=ranks,
+    )  # fmt: skip
 
 
 def _share_static(terrain: Terrain, models: dict, cache_dir: str) -> bool:
@@ -358,7 +364,7 @@ def _scores(p: np.ndarray, y: np.ndarray, w: np.ndarray, ranks: np.ndarray, top_
     eps = 1e-4
     q = np.clip(p, eps, 1 - eps)
     bce = -np.average(y * np.log(q) + (1 - y) * np.log(1 - q), weights=w)
-    pearson = float(np.corrcoef(p, y)[0, 1]) if np.std(p) > 0 else float("nan")
+    pearson = float(np.corrcoef(p, y)[0, 1]) if np.std(p) > 0 and np.std(y) > 0 else float("nan")
     return dict(
         pearson=pearson,
         mae=float(np.average(np.abs(p - y), weights=w)),

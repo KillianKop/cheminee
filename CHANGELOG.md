@@ -8,6 +8,11 @@ The flight package has its own version number (`version` in the JSON, see [docs/
 
 ### Added
 
+- `cheminee spatial-cv`: spatial cross-validation (Roberts et al. 2017). Networks are trained without whole
+  30 km squares of the map (and a 3 km buffer) and scored on them, against the analytical model on the same
+  samples; several feature sets on the same folds (`--features`, `-name` removes one). Samples keep their
+  position (`ThermalDataset.x_m`, `y_m`); `EvalConfig.keep_xy` scores an area only; `evaluate` returns the
+  raw predictions and ranks.
 - Test flights: `train` leaves 15 % of the flights out of training and validation (`TrainConfig.test_fraction`,
   `meta.validation.test_flights`); `evaluate --split test` scores them, and refuses networks trained without
   the same test flights. The validation flights are unchanged.
