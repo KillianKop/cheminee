@@ -225,6 +225,8 @@ def evaluate(
     from .train import validation_flights
 
     cfg, data_cfg = cfg or EvalConfig(), data_cfg or DatasetConfig()
+    # every measured sample counts once in the scores, whatever the weights of training
+    data_cfg = replace(data_cfg, glide_weight=1.0)
     t0 = time.perf_counter()
     shared = _share_static(terrain, models, cache_dir) if cache_dir else False
     if cfg.margin_m is None:  # shared layers are exact up to the window edge: the ranking disc is enough

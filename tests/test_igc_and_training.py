@@ -385,3 +385,15 @@ def test_spatial_cross_validation_scores_each_held_out_sample_once(terrain, igc_
     assert res["n_samples"] == held  # every held-out measured sample scored once
     assert res["scores"]["heuristic"]["rank_ci"][0] <= res["scores"]["heuristic"]["rank_percentile"]
     assert (tmp_path / "cv" / "fold0_net.pt").exists() and (tmp_path / "cv" / "fold1_net.pt").exists()
+
+
+def test_best_weights_by_default_and_unweighted_scores(terrain, igc_dir):
+    """Training defaults: the weights measured best; `evaluate` counts every measured sample once."""
+    from cheminee.lift import HeuristicLift
+    from cheminee.training import DatasetConfig
+    from cheminee.training.evaluate import EvalConfig, evaluate
+
+    d = DatasetConfig()
+    assert (d.background, d.bg_ratio, d.bg_weight, d.glide_weight) == ("near_track", 2.0, 1.0, 0.3)
+    res = evaluate(terrain, sorted(igc_dir.glob("*.igc")), {"h": HeuristicLift}, EvalConfig(val_fraction=0.5), d)
+    assert np.all(res["weight"] == 1.0)

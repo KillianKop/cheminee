@@ -101,6 +101,9 @@ The flight package has its own version number (`version` in the JSON, see [docs/
 
 ### Changed
 
+- `cheminee train` defaults to the sample weights that placed the thermals best on held-out flights:
+  `--background near-track --background-ratio 2 --background-weight 1 --glide-weight 0.3` (it was `map`, 0.5,
+  0.03 and 1). `evaluate` counts every measured sample once, whatever the training weights.
 - The default network inputs leave out the absolute altitude `z_km` (24 features): over ground held out of
   training it ranks thermals better without it (+0.005 [+0.004, +0.007], spatial cross-validation). Networks
   trained with it keep loading; `--features default,z_km` puts it back.

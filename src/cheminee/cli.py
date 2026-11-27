@@ -623,19 +623,19 @@ def _add_dataset_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument(
         "--background",
         choices=("map", "near-track"),
-        default="map",
+        default="near-track",
         help="where the 'no thermal here' samples are drawn: anywhere on the DEM (map), or around the pilot, away "
         "from the thermals of the flight (near-track: learns to tell a thermal from the ground around it)",
     )
     sp.add_argument("--background-radius-m", type=float, default=3000.0, help="radius of the near-track samples")
     sp.add_argument(
-        "--background-weight", type=float, default=0.03, help="weight of a background sample (a thermal sample: 1)"
+        "--background-weight", type=float, default=1.0, help="weight of a background sample (a thermal sample: 1)"
     )
-    sp.add_argument("--background-ratio", type=float, default=0.5, help="background samples drawn per thermal sample")
+    sp.add_argument("--background-ratio", type=float, default=2.0, help="background samples drawn per thermal sample")
     sp.add_argument(
         "--glide-weight",
         type=float,
-        default=1.0,
+        default=0.3,
         help="weight of a low glide sample (a thermal sample: 1); glides outnumber thermals ~15 to 1",
     )
 

@@ -120,8 +120,13 @@ that is, directly a lift index.
 | Kind | Where | Target $y$ | Weight |
 |---|---|---|---|
 | Thermal | **entry** point of the thermal, once per minute of climb | mean climb rate + $w_{sink}$ | 1 |
-| Low glide | under the pilot, when 30 to 400 m above the ground | instantaneous $w_{air}$ | 1 (`--glide-weight`) |
-| Background | random point of the DEM, random time of the flight (`--background map`, default); or within 3 km of the pilot at a random time, at least 400 m from the thermals of the flight (`--background near-track`); 0.5 per thermal sample (`--background-ratio`) | 0 | 0.03 (`--background-weight`) |
+| Low glide | under the pilot, when 30 to 400 m above the ground | instantaneous $w_{air}$ | 0.3 (`--glide-weight`) |
+| Background | within 3 km of the pilot at a random time, at least 400 m from the thermals of the flight (`--background near-track`, default), or a random point of the DEM (`--background map`); 2 per thermal sample (`--background-ratio`) | 0 | 1 (`--background-weight`) |
+
+These weights are the best of the variants measured on the validation flights: thermal rank 0.850, against
+0.699 with the options of the first networks (backgrounds anywhere on the DEM, 0.5 per thermal sample at weight
+0.03, glides at weight 1). The scores of `evaluate` count every measured sample once, whatever the training
+weights.
 
 Low glides are about 15 times more numerous than thermal samples: at equal weights they make most of the loss,
 and a vario on a glide says more about the hour and the luck of the pilot than about where the thermals are.

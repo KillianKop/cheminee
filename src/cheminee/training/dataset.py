@@ -46,16 +46,18 @@ class DatasetConfig:
     glide_sample_s: float = 4.0
     # low glides outnumber the thermal samples ~15 to 1: at weight 1 they drive the loss, and their (noisy)
     # vario says little about where the thermals are. A lower weight lets the network focus on the thermals.
-    glide_weight: float = 1.0
+    glide_weight: float = 0.3
     glide_agl_min_m: float = 30.0  # below: on the ground / landing
     glide_agl_max_m: float = 400.0  # above: the glide says nothing about the ground below
     vario_window_s: float = 20.0  # averaging window of the vertical speed in glides
-    bg_ratio: float = 0.5  # background samples per thermal sample
-    bg_weight: float = 0.03
+    # defaults: the best of the variants measured on held-out flights (docs/model.md 4.2); the first networks
+    # used background="map", bg_ratio=0.5, bg_weight=0.03, glide_weight=1.0
+    bg_ratio: float = 2.0  # background samples per thermal sample
+    bg_weight: float = 1.0
     # where the background pseudo-absences are drawn: "map" (anywhere on the DEM, at a random time of the flight)
     # or "near_track" (within bg_radius_m of where the pilot was at that time, at least bg_min_dist_m from the
     # thermals of the flight): the network then learns to tell a thermal from the ground around it
-    background: str = "map"
+    background: str = "near_track"
     bg_radius_m: float = 3000.0
     bg_min_dist_m: float = 400.0
     features: tuple[str, ...] | None = None  # network inputs (lift/features.py); None: DEFAULT_FEATURES
