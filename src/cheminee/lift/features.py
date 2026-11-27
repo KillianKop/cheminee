@@ -58,7 +58,12 @@ GEOMORPH = ("tpi_300m_radius", "tpi_2000m_radius", "profile_curvature_km", "plan
 # +0.013 [+0.009, +0.017] (95 % CI, paired bootstrap over the flights); the horizon ones (sky view factor,
 # shadows, insolation since sunrise, wind shelter) by +0.002 [-0.001, +0.004], not significant: they stay
 # available (DatasetConfig.features) but are left out, as they cost 16 more terrain layers.
-DEFAULT_FEATURES = tuple(n for n in FEATURE_NAMES if n in BASE_FEATURES or n in GEOMORPH)
+# The absolute altitude z_km is left out too: over ground held out of training (spatial cross-validation, 5
+# folds of 30 km squares) the network without it ranks thermals +0.005 [+0.004, +0.007] better and puts 3.5 %
+# more of them in its top 10 %: with it, the network learns the altitude of the thermals of its training area.
+# The altitude still enters through physical, relative inputs (ceiling above ground, snow, wind at altitude).
+REGIONAL = ("z_km",)
+DEFAULT_FEATURES = tuple(n for n in FEATURE_NAMES if (n in BASE_FEATURES or n in GEOMORPH) and n not in REGIONAL)
 
 SUN_LAGS_H = (0.0, 1.0, 2.0)  # the network learns the heating delay from these
 WIND_REF_MS = 5.0  # wind normalisation

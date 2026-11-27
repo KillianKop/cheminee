@@ -182,7 +182,10 @@ rank, 95 % interval of the paired difference with the 21 first features, bootstr
 | + 4 horizon features (sky view, shadows, insolation since sunrise, wind shelter) | 0.852 | 61.9 % | +0.002 [-0.001, +0.004] |
 | all 29 | 0.863 | 62.7 % | +0.013 [+0.009, +0.016] |
 
-A new network takes the 21 first features and the 4 landform ones (`DEFAULT_FEATURES`, `--features default`).
+A new network takes the 21 first features without the absolute altitude `z_km`, and the 4 landform ones: 24
+inputs (`DEFAULT_FEATURES`, `--features default`). The altitude was removed after the spatial cross-validation
+(section 4.6): over ground held out of training, the network transfers better without it. It still sees the
+altitude through relative, physical inputs: the ceiling above the ground, the snow line, the wind at altitude.
 The horizon features did not help significantly and cost 16 more terrain layers: they stay available
 (`--features all`, or names separated by commas). These numbers were used to choose the inputs, so they are a
 little optimistic; the test flights (section 4.5) give the unbiased score of the chosen network.
@@ -194,7 +197,7 @@ cell up to 10 cells, then at distances growing by 6 %; beyond the edge of the DE
 
 ### 4.4 Network and training (`training/train.py`)
 
-Multilayer perceptron (25 inputs by default) → 64 → 64 → 32 → 1, SiLU activations, sigmoid output. Standardised
+Multilayer perceptron (24 inputs by default) → 64 → 64 → 32 → 1, SiLU activations, sigmoid output. Standardised
 inputs, weighted binary cross-entropy with continuous targets, AdamW, early stopping. The **flights** (not the
 points: the samples of a flight share its day and its pilot) are split in three:
 

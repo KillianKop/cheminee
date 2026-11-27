@@ -675,7 +675,8 @@ def main(argv=None) -> None:
     sp.add_argument(
         "--features",
         default="default",
-        help="network inputs: default (21 base + 4 landform features), base, all, names separated by commas, "
+        help="network inputs: default (base without z_km + 4 landform features), base, all, names separated by "
+        "commas, "
         "and -name to remove one (default,-z_km)",
     )
     sp.set_defaults(func=cmd_train)

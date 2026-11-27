@@ -222,7 +222,7 @@ planner needs. The checkpoint records the options (`meta.dataset`).
 | `--background-weight` | `0.03` | weight of a background sample (a thermal sample weighs 1) |
 | `--background-ratio` | `0.5` | background samples drawn per thermal sample |
 | `--glide-weight` | `1.0` | weight of a low glide sample; glides outnumber thermal samples about 15 to 1 |
-| `--features` | `default` | network inputs: `default` (21 base + 4 landform features), `base`, `all`, or names separated by commas |
+| `--features` | `default` | network inputs: `default` (21 base without the absolute altitude, + 4 landform features), `base`, `all`, names separated by commas, `-name` removes one |
 
 `train` prints the *thermal AUC* of the validation flights: the probability that a thermal sample scores above
 a background sample (0.5 = chance). With `--background near-track` it says whether the network finds the

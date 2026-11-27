@@ -173,3 +173,10 @@ def test_shared_terrain_layers_are_the_whole_dem_ones(terrain, tmp_path):
     expected = full[:, r0 : r0 + win.ny, c0 : c0 + win.nx].reshape(len(layers), -1).T
     assert np.array_equal(lift.static, expected)
     assert np.isfinite(lift.field(13.0)).all()
+
+
+def test_default_features_leave_out_the_absolute_altitude():
+    """Spatial cross-validation: networks transfer better to unknown ground without z_km (docs/model.md 4.6)."""
+    assert "z_km" not in ft.DEFAULT_FEATURES and len(ft.DEFAULT_FEATURES) == 24
+    assert set(ft.GEOMORPH) <= set(ft.DEFAULT_FEATURES)
+    assert "z_km" in ft.static_layers(ft.DEFAULT_FEATURES)  # still computed: ceiling, snow and wind use it

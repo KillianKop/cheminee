@@ -101,6 +101,9 @@ The flight package has its own version number (`version` in the JSON, see [docs/
 
 ### Changed
 
+- The default network inputs leave out the absolute altitude `z_km` (24 features): over ground held out of
+  training it ranks thermals better without it (+0.005 [+0.004, +0.007], spatial cross-validation). Networks
+  trained with it keep loading; `--features default,z_km` puts it back.
 - `cheminee plan / export --forecast` takes the forecast at the takeoff when one is given (it was the centre of
   the map), and at three points by default.
 - The sample DEM moved to `data/dem/sample/`: extract it with
