@@ -136,6 +136,7 @@ def test_open_meteo_payload_conversion():
         "wind_dir_deg",
         "wind_aloft_speed_kmh",
         "wind_aloft_dir_deg",
+        "cape_jkg",
     }
     assert w.station_alt_m == 650.0 and w.cloud_cover == pytest.approx(0.3)
     assert 1000 < w.ceiling(13.5) <= 650 + 1500 and w.ceiling(13.5) > w.ceiling(8.0)
@@ -167,3 +168,48 @@ def test_best_match_sends_no_model():
     assert "models=" not in build_url(44.0, 6.2, day, "best_match", today=today)
     assert "models=icon_d2" in build_url(44.0, 6.2, day, "icon_d2", today=today)
     assert all(len(v) == 5 for v in FORECAST_MODELS.values()) and "meteofrance_seamless" in FORECAST_MODELS
+
+
+def test_model_fields_for_the_network():
+    """Cloud layers, global radiation (centred on its hour), CAPE and the 850-700 hPa lapse rate are kept hour
+    by hour; the network reads them, with neutral values for a weather that has none."""
+    from cheminee.lift import features as ft
+
+    hours = list(range(24))
+    payload = {
+        "elevation": 650.0,
+        "hourly": {
+            "time": [f"2026-06-29T{h:02d}:00" for h in hours],
+            "temperature_2m": [25.0] * 24,
+            "dew_point_2m": [10.0] * 24,
+            "cloud_cover": [40.0] * 24,
+            "cloud_cover_low": [10.0] * 24,
+            "cloud_cover_mid": [20.0] * 24,
+            "cloud_cover_high": [30.0] * 24,
+            "shortwave_radiation": [max(0.0, 800.0 - 60.0 * abs(h - 12)) for h in hours],
+            "cape": [400.0] * 24,
+            "temperature_850hPa": [15.0] * 24,
+            "temperature_700hPa": [2.0] * 24,
+            "geopotential_height_850hPa": [1500.0] * 24,
+            "geopotential_height_700hPa": [3100.0] * 24,
+        },
+    }
+    w = weather_from_payload(payload, lon=0.0)
+    assert {"cloud_low", "cloud_mid", "cloud_high", "cape_jkg", "shortwave_wm2", "lapse_rate_kkm"} <= set(w.hourly)
+    assert w._value("lapse_rate_kkm", 12.0) == pytest.approx(13.0 / 1.6)
+    assert w._value("shortwave_wm2", 11.5) == pytest.approx(800.0)  # the 12 h value is the 11-12 h mean
+    assert Weather.from_dict(w.to_dict()).hourly == w.hourly  # saved in the weather files
+
+    # Haurwitz (1945): 1098 exp(-0.059) W/m2 with the sun at the zenith, 0 below the horizon
+    assert ft.clear_sky_ghi(1.0) == pytest.approx(1098.0 * np.exp(-0.059))
+    assert ft.clear_sky_ghi(-0.1) == 0.0
+    sin_el = np.array([0.8, 0.01])
+    got = ft._weather_features(w, 11.5, sin_el)
+    assert got["cloud_low"] == pytest.approx(0.1) and got["cloud_high"] == pytest.approx(0.3)
+    assert got["cape_log"] == pytest.approx(np.log1p(400.0))
+    assert got["clear_sky_index"][0] == pytest.approx(800.0 / float(ft.clear_sky_ghi(0.8)))
+    assert got["clear_sky_index"][1] == 0.0  # sun on the horizon: not defined
+    plain = ft._weather_features(Weather(cloud_cover=0.5), 12.0, sin_el)  # manual weather: neutral values
+    assert plain["cloud_low"] == 0.5 and plain["cloud_mid"] == plain["cloud_high"] == 0.0
+    assert plain["lapse_rate_kkm"] == ft.ISA_LAPSE_KKM and plain["cape_log"] == 0.0
+    assert np.all(plain["clear_sky_index"] == Weather(cloud_cover=0.5).sun_factor(12.0))

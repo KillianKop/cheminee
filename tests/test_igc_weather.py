@@ -95,7 +95,8 @@ def test_fetch_weather_writes_three_rounded_points(tmp_path, monkeypatch):
     track = _track([(0.0, 0.0), (12.0, 2.0), (6.0, 11.0), (0.5, 0.5)])
     write_igc(str(tmp_path / "a.igc"), track)
     write_igc(str(tmp_path / "b.IGC"), track)  # same flight twice: no new request
-    cli.main(["fetch-weather", str(tmp_path), "--pause", "0"])
+    cache = ["--payload-cache", str(tmp_path / "cache")]  # never the cache of the repository
+    cli.main(["fetch-weather", str(tmp_path), "--pause", "0", *cache])
     assert len(calls) == 3
     for lat, lon, date, _ in calls:
         assert date == track.date
@@ -104,8 +105,11 @@ def test_fetch_weather_writes_three_rounded_points(tmp_path, monkeypatch):
     assert [q.role for q in points] == ["TP1", "TP2", "TP3"] and all(q.hour_utc is not None for q in points)
     meta = json.loads((tmp_path / "a.weather.json").read_text())["meta"]
     assert meta["position_rounding_deg"] == 0.02 and "Open-Meteo" in meta["source"]
-    cli.main(["fetch-weather", str(tmp_path), "--pause", "0"])
+    cli.main(["fetch-weather", str(tmp_path), "--pause", "0", *cache])
     assert len(calls) == 3  # existing files are kept
+    cli.main(["fetch-weather", str(tmp_path), "--pause", "0", "--overwrite", *cache])
+    assert len(calls) == 3  # rewritten from the cached answers, without a request
+    assert len(list((tmp_path / "cache").glob("*.json"))) == 3
 
 
 def test_training_samples_take_the_weather_of_the_nearest_point(terrain, tmp_path):

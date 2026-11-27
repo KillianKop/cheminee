@@ -50,7 +50,10 @@ BASE_DYNAMIC = (
     "cos_solar_hour",
 )
 HORIZON_DYNAMIC = ("sunlit_now", "insolation_since_sunrise_h", "wind_shelter_rad")
-DYNAMIC_NAMES = BASE_DYNAMIC + HORIZON_DYNAMIC
+# Weather of the day from the model fields (weather/openmeteo.py), with a neutral value when a weather has none
+# (manual weather, older weather files): see WEATHER_DEFAULTS
+WEATHER_DYNAMIC = ("cloud_low", "cloud_mid", "cloud_high", "clear_sky_index", "cape_log", "lapse_rate_kkm")
+DYNAMIC_NAMES = BASE_DYNAMIC + HORIZON_DYNAMIC + WEATHER_DYNAMIC
 FEATURE_NAMES = STATIC_NAMES + DYNAMIC_NAMES
 BASE_FEATURES = BASE_STATIC + BASE_DYNAMIC  # the 21 features of the first networks
 GEOMORPH = ("tpi_300m_radius", "tpi_2000m_radius", "profile_curvature_km", "plan_curvature_km")
@@ -74,6 +77,9 @@ INSOLATION_STEP_H = 0.25
 CALM_MS = 0.5  # below: no wind direction, no shelter
 HORIZON_LAYERS = tuple(f"horizon_{k:02d}" for k in range(N_AZIMUTHS))  # internal static layers (not inputs)
 TERRAIN_REACH_M = HORIZON_M  # farthest terrain a static feature of a cell looks at
+HAURWITZ_WM2, HAURWITZ_K = 1098.0, 0.059  # clear-sky GHI = 1098 cos z exp(-0.059 / cos z) (Haurwitz 1945)
+CLEAR_SKY_MIN_WM2 = 50.0  # below (sun within a few degrees of the horizon) the clear-sky index is not defined: 0
+ISA_LAPSE_KKM = 6.5  # lapse rate of the ICAO standard atmosphere, when a weather has no sounding
 
 
 def check_names(names) -> tuple[str, ...]:
@@ -192,6 +198,37 @@ def insolation_since_sunrise(nx, ny, nz, horizon, day_of_year, hour_utc, lat_deg
     return total
 
 
+def clear_sky_ghi(sin_elevation) -> np.ndarray:
+    """Global horizontal irradiance under a clear sky (W/m2), Haurwitz (1945) as given by Reno, Hansen & Stein
+    (2012): 1098 cos z exp(-0.059 / cos z), cos z = sin(sun elevation); 0 when the sun is down."""
+    cz = np.asarray(sin_elevation, dtype=float)
+    with np.errstate(divide="ignore", over="ignore"):
+        return np.where(cz > 0, HAURWITZ_WM2 * cz * np.exp(-HAURWITZ_K / np.maximum(cz, 1e-6)), 0.0)
+
+
+def _weather_features(weather: Weather, h: float, sin_el: np.ndarray) -> dict:
+    """WEATHER_DYNAMIC values at solar hour h (scalars, but the clear-sky index per point: its sun elevation)."""
+    total = float(np.clip(weather._value("cloud_cover", h), 0, 1))
+    has_layers = "cloud_low" in weather.hourly
+    out = {
+        # without layers, the whole cover is taken as low cloud (the one that shades the ground most)
+        "cloud_low": float(weather._value("cloud_low", h)) if has_layers else total,
+        "cloud_mid": float(weather._value("cloud_mid", h)) if "cloud_mid" in weather.hourly else 0.0,
+        "cloud_high": float(weather._value("cloud_high", h)) if "cloud_high" in weather.hourly else 0.0,
+        "cape_log": float(np.log1p(max(float(weather._value("cape_jkg", h, 0.0)), 0.0))),
+        "lapse_rate_kkm": float(weather._value("lapse_rate_kkm", h, ISA_LAPSE_KKM)),
+    }
+    if "shortwave_wm2" in weather.hourly:
+        clear = clear_sky_ghi(sin_el)
+        ghi = float(weather._value("shortwave_wm2", h))
+        out["clear_sky_index"] = np.where(
+            clear >= CLEAR_SKY_MIN_WM2, np.clip(ghi / np.maximum(clear, 1.0), 0, 1.5), 0.0
+        )
+    else:  # the cloud-cover relation of the analytical model (Kasten & Czeplak), the same for every point
+        out["clear_sky_index"] = np.full(len(sin_el), float(weather.sun_factor(h)))
+    return out
+
+
 def assemble(
     static: np.ndarray, day_of_year, hour_utc, lat_deg: float, lon_deg: float, weather: Weather, names=FEATURE_NAMES
 ) -> np.ndarray:
@@ -230,6 +267,9 @@ def assemble(
         cover[m] = 1.0 - weather.sun_factor(float(h))  # radiation lost to clouds
         strength[m] = weather.strength(float(h))
         ceiling[m] = np.clip((weather.ceiling(float(h)) - z_m[m]) / 1000.0, 0, 3)
+        if any(name in names for name in WEATHER_DYNAMIC):
+            for name, value in _weather_features(weather, float(h), out["sin_sun_elevation"][m]).items():
+                out.setdefault(name, np.zeros(n))[m] = value
         if "wind_shelter_rad" in names:  # shelter from the synoptic wind (no breeze), where it comes from
             w = weather.wind_vec(z_m[m], float(h))
             up_az[m] = np.degrees(np.arctan2(-w[0], -w[1]))

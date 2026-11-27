@@ -22,6 +22,13 @@ HOURLY_KEYS = (
     "wind_aloft_dir_deg",
     "cloud_cover",
     "thermal_strength",
+    # model fields read by the network only (lift/features.py WEATHER_DYNAMIC); fractions, J/kg, W/m2, K/km
+    "cloud_low",
+    "cloud_mid",
+    "cloud_high",
+    "cape_jkg",
+    "shortwave_wm2",
+    "lapse_rate_kkm",
 )
 
 

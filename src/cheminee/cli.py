@@ -300,6 +300,41 @@ def cmd_sounding(args) -> None:
 SITE_ROUND_DEG = 0.02  # positions sent to Open-Meteo are rounded (~2 km): the route of a flight stays private
 
 
+def _payload_path(cache_dir: str | None, key: tuple) -> str | None:
+    """Cache file of an Open-Meteo answer: (date, model, lat, lon) and the variables asked for (a new variable
+    makes a new request)."""
+    if not cache_dir:
+        return None
+    import datetime as dt
+    import hashlib
+
+    from .weather import openmeteo
+
+    date, model, lat, lon = key
+    url = openmeteo.build_url(lat, lon, date, model, today=date + dt.timedelta(days=30))
+    return os.path.join(cache_dir, f"{date.isoformat()}_{hashlib.sha256(url.encode()).hexdigest()[:16]}.json")
+
+
+def _cached_payload(cache_dir: str | None, key: tuple) -> dict | None:
+    import json
+
+    path = _payload_path(cache_dir, key)
+    if path is None or not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _cache_payload(cache_dir: str | None, key: tuple, payload: dict) -> None:
+    import json
+
+    path = _payload_path(cache_dir, key)
+    if path is not None:
+        os.makedirs(cache_dir, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+
+
 def cmd_fetch_weather(args) -> None:
     """Download the archived weather of each IGC flight at three points of it (`igc.sites.flight_sites`: the
     turnpoints of a triangle, or start / middle / far point of a straight cross) and write its `.weather.json`."""
@@ -324,10 +359,15 @@ def cmd_fetch_weather(args) -> None:
                 lon = round(round(float(track.lon[idx]) / SITE_ROUND_DEG) * SITE_ROUND_DEG, 4)
                 key = (track.date, args.forecast_model, lat, lon)
                 if key not in payloads:
-                    if requests:
-                        time.sleep(args.pause)
-                    payloads[key] = openmeteo.fetch_payload(lat, lon, track.date, args.forecast_model)
-                    requests += 1
+                    cached = _cached_payload(args.payload_cache, key)
+                    if cached is not None:
+                        payloads[key] = cached
+                    else:
+                        if requests:
+                            time.sleep(args.pause)
+                        payloads[key] = openmeteo.fetch_payload(lat, lon, track.date, args.forecast_model)
+                        requests += 1
+                        _cache_payload(args.payload_cache, key, payloads[key])
                 try:
                     weather = openmeteo.weather_from_payload(payloads[key], lon, Weather(breeze_kmh=0.0))
                 except openmeteo.ForecastUnavailable as exc:
@@ -637,6 +677,12 @@ def main(argv=None) -> None:
     sp.add_argument("--forecast-model", default="meteofrance_seamless")
     sp.add_argument("--overwrite", action="store_true", help="replace existing .weather.json files")
     sp.add_argument("--pause", type=float, default=0.5, help="seconds between two requests")
+    sp.add_argument(
+        "--payload-cache",
+        default=os.path.join("data", "cache", "openmeteo"),
+        help="keep the raw Open-Meteo answers there: a later --overwrite converts them again without a request, "
+        "as long as the variables asked for are the same (empty string: no cache)",
+    )
     sp.set_defaults(func=cmd_fetch_weather)
 
     sp = sub.add_parser("export", help="write the flight package (JSON) read by the vautour navigation app")

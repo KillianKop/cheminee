@@ -65,6 +65,10 @@ SURFACE_VARS = (
     "boundary_layer_height",
     "cape",
     "freezing_level_height",
+    "cloud_cover_low",  # native AROME fields: cloud cover per layer and global radiation
+    "cloud_cover_mid",
+    "cloud_cover_high",
+    "shortwave_radiation",  # W/m2, mean of the PRECEDING hour
 )
 LEVEL_VARS = ("temperature", "dew_point", "geopotential_height", "wind_speed", "wind_direction")
 LEVELS_HPA = (950, 925, 900, 850, 800, 750, 700, 650, 600, 550, 500)
@@ -199,6 +203,27 @@ def weather_from_payload(payload: dict, lon: float, base: Weather | None = None)
             w.thermal_strength = float(np.clip(0.75 + 0.5 * np.nanmax(cape[day]) / 600.0, 0.75, 1.25))
         if np.nanmax(cape[day]) > 1200.0:
             w.overdev_hour = float(solar[day][np.nanargmax(cape[day])])
+    # -- network inputs (lift/features.py): raw hourly fields of the model, kept as they come --------------
+    for key, name, scale in (
+        ("cloud_low", "cloud_cover_low", 0.01),
+        ("cloud_mid", "cloud_cover_mid", 0.01),
+        ("cloud_high", "cloud_cover_high", 0.01),
+        ("cape_jkg", "cape", 1.0),
+    ):
+        values = _series(h, name)
+        if values is not None and not np.isnan(values).all():
+            hourly[key] = clean(values * scale)
+    ghi = _series(h, "shortwave_radiation")
+    if ghi is not None and not np.isnan(ghi).all():  # an hourly mean belongs to the middle of its hour
+        ok = ~np.isnan(ghi)
+        hourly["shortwave_wm2"] = [list(map(float, solar[ok] - 0.5)), list(map(float, ghi[ok]))]
+    t850, t700 = _series(h, "temperature_850hPa"), _series(h, "temperature_700hPa")
+    z850, z700 = _series(h, "geopotential_height_850hPa"), _series(h, "geopotential_height_700hPa")
+    if all(v is not None for v in (t850, t700, z850, z700)):
+        with np.errstate(invalid="ignore", divide="ignore"):
+            lapse = (t850 - t700) / (z700 - z850) * 1000.0  # K/km, positive when the air cools with height
+        if not np.isnan(lapse).all():
+            hourly["lapse_rate_kkm"] = clean(lapse)
     frz = _series(h, "freezing_level_height")
     if frz is not None and not np.isnan(frz[day]).all() and np.nanmean(frz[day]) < 2500.0:
         w.snow_line_m = float(np.nanmean(frz[day]) - 300.0)
