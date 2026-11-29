@@ -23,6 +23,7 @@ class TrainConfig:
     test_fraction: float = 0.15  # fraction of FLIGHTS never used: the unbiased score of the chosen model
     patience: int = 8  # early stopping (epochs without validation improvement)
     seed: int = 0
+    device: str = "auto"  # "auto" (a CUDA GPU this build of torch supports, else the CPU), "cpu", "cuda", "cuda:1"
 
 
 def validation_flights(flights, val_fraction: float, seed: int) -> np.ndarray:
@@ -57,6 +58,43 @@ def test_flights(flights, val_fraction: float, test_fraction: float, seed: int) 
     return rng.choice(rest, min(len(rest), max(1, int(round(test_fraction * len(flights))))), replace=False)
 
 
+def resolve_device(spec: str = "auto") -> torch.device:
+    """The torch device to train on. "auto": the first CUDA GPU if this build of torch runs on it (a CPU-only
+    torch, no driver, or a GPU generation the build has no kernels for: the CPU), else the CPU. Prints why."""
+    if spec == "cpu":
+        return torch.device("cpu")
+    if not torch.cuda.is_available():
+        if spec != "auto":
+            raise SystemExit(
+                f"--device {spec}: no usable CUDA GPU (torch {torch.__version__}, CUDA build {torch.version.cuda}): "
+                "install the CUDA build of torch for your GPU (README, 'GPU') and an up-to-date NVIDIA driver"
+            )
+        return torch.device("cpu")
+    device = torch.device("cuda" if spec == "auto" else spec)
+    major, minor = torch.cuda.get_device_capability(device)
+    arch = f"sm_{major}{minor}"
+    if arch not in torch.cuda.get_arch_list():  # e.g. a Pascal GPU with a torch built for Turing and newer
+        message = (
+            f"{torch.cuda.get_device_name(device)} ({arch}) is not in the GPUs of this torch build "
+            f"({', '.join(torch.cuda.get_arch_list())}): see README, 'GPU'"
+        )
+        if spec != "auto":
+            raise SystemExit(f"--device {spec}: {message}")
+        print(f"[train] {message}; training on the CPU")
+        return torch.device("cpu")
+    torch.backends.cuda.matmul.allow_tf32 = True  # TF32 on Ampere and newer (RTX 30xx to 50xx); no effect before
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+    return device
+
+
+def describe(device: torch.device) -> str:
+    if device.type != "cuda":
+        return "cpu"
+    major, minor = torch.cuda.get_device_capability(device)
+    return f"{device} ({torch.cuda.get_device_name(device)}, sm_{major}{minor})"
+
+
 def split_by_flight(ds: ThermalDataset, val_fraction: float, seed: int, test_fraction: float = 0.0):
     """Split samples so that a flight is entirely in train, in validation or in test (left out of both)."""
     val = np.isin(ds.group, validation_flights(ds.group, val_fraction, seed))
@@ -70,10 +108,11 @@ def train(
     """Train a ThermalNet. Returns (model, history dict)."""
     cfg = cfg or TrainConfig()
     torch.manual_seed(cfg.seed)
+    device = resolve_device(cfg.device)
     tr, va = split_by_flight(ds, cfg.val_fraction, cfg.seed, cfg.test_fraction)
-    X, y, w = (torch.from_numpy(a) for a in (ds.X, ds.y, ds.w))
+    X, y, w = (torch.from_numpy(a).to(device) for a in (ds.X, ds.y, ds.w))
 
-    model = ThermalNet(ds.X.shape[1], cfg.hidden, ds.feature_names)
+    model = ThermalNet(ds.X.shape[1], cfg.hidden, ds.feature_names).to(device)
     model.mean.copy_(X[tr].mean(dim=0))
     model.std.copy_(X[tr].std(dim=0).clamp_min(1e-6))
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -86,33 +125,33 @@ def train(
 
     va_kind = ds.kind[va] if ds.kind is not None else np.full(int(va.sum()), -1)
 
-    tr_idx, va_idx = torch.from_numpy(np.flatnonzero(tr)), torch.from_numpy(np.flatnonzero(va))
+    tr_idx, va_idx = (torch.from_numpy(np.flatnonzero(m)).to(device) for m in (tr, va))
     history = {"train_loss": [], "val_loss": [], "val_auc": []}
     best, best_state, stale = np.inf, None, 0
     print(
-        f"[train] {len(tr_idx)} train / {len(va_idx)} validation samples "
+        f"[train] on {describe(device)}: {len(tr_idx)} train / {len(va_idx)} validation samples "
         f"({len(np.unique(ds.group[tr]))} / {len(np.unique(ds.group[va]))} flights, "
         f"{len(test_flights(ds.group, cfg.val_fraction, cfg.test_fraction, cfg.seed))} test flights left out), "
         f"{sum(p.numel() for p in model.parameters())} parameters"
     )
     for epoch in range(cfg.epochs):
         model.train()
-        perm = tr_idx[torch.randperm(len(tr_idx))]
-        total = 0.0
+        perm = tr_idx[torch.randperm(len(tr_idx), device=device)]
+        total = torch.zeros((), device=device)  # summed on the device: no synchronisation per batch
         for batch in perm.split(cfg.batch_size):
             opt.zero_grad()
             loss = loss_fn(batch)
             loss.backward()
             opt.step()
-            total += loss.item() * len(batch)
+            total += loss.detach() * len(batch)
         sched.step()
         model.eval()
         with torch.no_grad():
             logits = model(X[va_idx])
             val_loss = loss_fn(va_idx, logits).item()
-        history["train_loss"].append(total / len(tr_idx))
+        history["train_loss"].append(total.item() / len(tr_idx))
         history["val_loss"].append(val_loss)
-        history["val_auc"].append(thermal_auc(logits.numpy(), va_kind))
+        history["val_auc"].append(thermal_auc(logits.cpu().numpy(), va_kind))
         if epoch % 5 == 0 or epoch == cfg.epochs - 1:
             print(
                 f"[train] epoch {epoch + 1:3d}  train {history['train_loss'][-1]:.4f}  val {val_loss:.4f}  "
@@ -130,7 +169,8 @@ def train(
     model.eval()
 
     with torch.no_grad():
-        pred = torch.sigmoid(model(X[va_idx])).numpy()
+        pred = torch.sigmoid(model(X[va_idx])).cpu().numpy()
+    model.cpu()  # saved and used on the CPU: a network trained on a GPU runs anywhere
     y_val, w_val = ds.y[va], ds.w[va]
     history.update(
         val_pred=pred,
@@ -230,6 +270,7 @@ def train_context(
     from ..lift.neural import ContextNet, sample_context
 
     cfg, ccfg = cfg or TrainConfig(), ccfg or ContextConfig()
+    device = resolve_device(cfg.device)
     if ds.x_m is None:
         raise ValueError("train_context needs the positions of the samples (build_dataset keeps them)")
     torch.manual_seed(cfg.seed)
@@ -238,18 +279,18 @@ def train_context(
     layers = ft.static_layers(ds.feature_names)
     ctx = ft.context_grid(ft.static_stack(terrain, ds.feature_names), layers, factor)
     rows, cols = terrain.xy_to_rowcol(ds.x_m, ds.y_m)
-    coords = torch.from_numpy(ft.context_coords(rows, cols, factor, ctx.shape[1:]))
-    ctx_t = torch.from_numpy(ctx)
+    coords = torch.from_numpy(ft.context_coords(rows, cols, factor, ctx.shape[1:])).to(device)
+    ctx_t = torch.from_numpy(ctx).to(device)
     tr, va = split_by_flight(ds, cfg.val_fraction, cfg.seed, cfg.test_fraction)
-    X, y, w = (torch.from_numpy(a) for a in (ds.X, ds.y, ds.w))
-    model = ContextNet(ds.feature_names, cfg.hidden, ccfg.channels, ccfg.dilations, factor)
+    X, y, w = (torch.from_numpy(a).to(device) for a in (ds.X, ds.y, ds.w))
+    model = ContextNet(ds.feature_names, cfg.hidden, ccfg.channels, ccfg.dilations, factor).to(device)
     model.mean.copy_(X[tr].mean(dim=0))
     model.std.copy_(X[tr].std(dim=0).clamp_min(1e-6))
     model.cmean.copy_(ctx_t.mean(dim=(1, 2)))
     model.cstd.copy_(ctx_t.std(dim=(1, 2)).clamp_min(1e-6))
     opt = torch.optim.AdamW(model.parameters(), lr=ccfg.lr, weight_decay=cfg.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, ccfg.epochs)
-    tr_idx, va_idx = torch.from_numpy(np.flatnonzero(tr)), torch.from_numpy(np.flatnonzero(va))
+    tr_idx, va_idx = (torch.from_numpy(np.flatnonzero(m)).to(device) for m in (tr, va))
     va_kind = ds.kind[va] if ds.kind is not None else np.full(int(va.sum()), -1)
 
     def logits_of(idx, maps):
@@ -262,13 +303,14 @@ def train_context(
     history = {"train_loss": [], "val_loss": [], "val_auc": []}
     best, best_state, stale = np.inf, None, 0
     print(
-        f"[train] context network: {len(tr_idx)} train / {len(va_idx)} validation samples, context "
+        f"[train] context network on {describe(device)}: {len(tr_idx)} train / {len(va_idx)} validation samples, "
+        f"context "
         f"{ctx.shape[1]}x{ctx.shape[2]} blocks of {factor} cells, reach {model.reach_cells()} cells, "
         f"{sum(p.numel() for p in model.parameters())} parameters"
     )
     for epoch in range(ccfg.epochs):
         model.train()
-        perm = tr_idx[torch.randperm(len(tr_idx))]
+        perm = tr_idx[torch.randperm(len(tr_idx), device=device)]
         total = 0.0
         for batch in perm.split(ccfg.batch_size):
             opt.zero_grad()
@@ -276,7 +318,7 @@ def train_context(
             loss = loss_of(batch, model(X[batch], sample_context(maps, coords[batch])))
             loss.backward()
             opt.step()
-            total += loss.item() * len(batch)
+            total += loss.item() * len(batch)  # one synchronisation per step: the steps are few and large
         sched.step()
         model.eval()
         with torch.no_grad():
@@ -285,7 +327,7 @@ def train_context(
             val_loss = loss_of(va_idx, logits).item()
         history["train_loss"].append(total / len(tr_idx))
         history["val_loss"].append(val_loss)
-        history["val_auc"].append(thermal_auc(logits.numpy(), va_kind))
+        history["val_auc"].append(thermal_auc(logits.cpu().numpy(), va_kind))
         if epoch % 5 == 0 or epoch == ccfg.epochs - 1:
             print(
                 f"[train] epoch {epoch + 1:3d}  train {history['train_loss'][-1]:.4f}  val {val_loss:.4f}  "
@@ -302,7 +344,8 @@ def train_context(
     model.load_state_dict(best_state)
     model.eval()
     with torch.no_grad():
-        pred = torch.sigmoid(logits_of(va_idx, model.embed(ctx_t))).numpy()
+        pred = torch.sigmoid(logits_of(va_idx, model.embed(ctx_t))).cpu().numpy()
+    model.cpu()  # saved and used on the CPU: a network trained on a GPU runs anywhere
     y_val, w_val = ds.y[va], ds.w[va]
     history.update(
         val_pred=pred,

@@ -73,3 +73,25 @@ def test_train_context_end_to_end(terrain, igc_dir, tmp_path):
     assert factory.context_reach_m(terrain) == pytest.approx(again.reach_cells() * max(terrain.dx, terrain.dy))
     res = evaluate(terrain, paths, {"h": HeuristicLift, "ctx": factory}, EvalConfig(val_fraction=0.5, tile_m=3000.0))
     assert res["scores"]["ctx"]["n_thermals"] == res["scores"]["h"]["n_thermals"] > 0
+
+
+def test_device_choice(monkeypatch, capsys):
+    """auto: the GPU only when this torch build has kernels for it, else the CPU; an explicit GPU that cannot
+    run stops with the reason."""
+    from cheminee.training.train import resolve_device
+
+    assert resolve_device("cpu").type == "cpu"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert resolve_device("auto").type == "cpu"
+    with pytest.raises(SystemExit, match="no usable CUDA GPU"):
+        resolve_device("cuda")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d=None: (12, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda d=None: "RTX 5090")
+    monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: ["sm_61", "sm_86"])
+    assert resolve_device("auto").type == "cpu"  # a build without Blackwell kernels
+    assert "sm_120" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="sm_120"):
+        resolve_device("cuda")
+    monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: ["sm_61", "sm_120"])
+    assert resolve_device("auto") == torch.device("cuda")

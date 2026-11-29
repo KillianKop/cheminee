@@ -15,9 +15,9 @@ The physics is explained in [docs/model.md](docs/model.md). Read it before chang
 ## Commands
 
 ```bash
-pip install -e ".[dev]"                                # once; CPU torch is enough
+pip install -e ".[dev]"                                # once; CPU torch is enough (GPU: README, 'Training on a GPU')
 tar -xzf data/dem/sample/rasters_COP30_sample.tar.gz -C data/dem/sample/   # once -> data/dem/sample/output_hh.asc
-pytest                                                 # 121 tests, ~90 s, no network
+pytest                                                 # 122 tests, ~60 s, no network
 pytest tests/test_planner.py -k triangle               # one area
 ruff check . && ruff format --check .                  # lint + format check (CI runs both)
 ruff check --fix . && ruff format .                    # fix

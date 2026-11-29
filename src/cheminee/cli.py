@@ -632,7 +632,7 @@ def cmd_day_cv(args) -> None:
     )
     result = day_cv(
         _load_terrain(args), paths, variants, _dataset_config(args),
-        TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed), eval_cfg,
+        TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed, device=args.device), eval_cfg,
         DayCVConfig(n_folds=args.folds, seed=args.seed), args.out_dir, args.workers, args.cache_dir, archs,
     )  # fmt: skip
     print_day_cv(result)
@@ -657,8 +657,8 @@ def cmd_spatial_cv(args) -> None:
     )
     result = spatial_cv(
         _load_terrain(args), paths, variants, _dataset_config(args),
-        TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed), eval_cfg, cfg, args.out_dir, args.workers,
-        args.cache_dir, archs,
+        TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed, device=args.device), eval_cfg, cfg,
+        args.out_dir, args.workers, args.cache_dir, archs,
     )  # fmt: skip
     print_pooled(result, eval_cfg)
 
@@ -677,7 +677,7 @@ def cmd_train(args) -> None:
     data_cfg = _dataset_config(args)
     terrain = _load_terrain(args)
     dataset = build_dataset(terrain, paths, data_cfg)
-    cfg = TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed)
+    cfg = TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed, device=args.device)
     validation = dict(  # lets `evaluate` read the validation flights only (indices and a fingerprint, no names)
         flights=sorted(int(k) for k in validation_flights(dataset.group, cfg.val_fraction, cfg.seed)),
         test_flights=sorted(int(k) for k in test_flights(dataset.group, cfg.val_fraction, cfg.test_fraction, cfg.seed)),
@@ -695,9 +695,18 @@ def cmd_train(args) -> None:
         plot_report(history, args.report)
 
 
+def _add_device_arg(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument(
+        "--device",
+        default="auto",
+        help="where to train: auto (a CUDA GPU if the installed torch runs on it, else the CPU), cpu, cuda, cuda:1",
+    )
+
+
 def _add_dataset_args(sp: argparse.ArgumentParser) -> None:
-    """Options of the training samples, shared by `train` and `spatial-cv`."""
+    """Options of the training samples and device, shared by `train`, `spatial-cv` and `day-cv`."""
     _add_landcover_arg(sp)
+    _add_device_arg(sp)
     sp.add_argument(
         "--background",
         choices=("map", "near-track"),

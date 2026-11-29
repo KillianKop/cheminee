@@ -295,6 +295,29 @@ python scripts/synthetic_benchmark.py $DEM models/thermal_net.pt
 IGC files are personal data: only train on tracks whose pilots agreed, and do not commit them (`data/` is
 ignored by git, except the READMEs and the sample DEM, and `*.igc` is ignored everywhere).
 
+### Training on a GPU
+
+Training runs on an NVIDIA GPU when the installed torch can use it (`--device auto`, the default, of `train`,
+`spatial-cv` and `day-cv`; `--device cpu` forces the CPU, `--device cuda:1` picks a GPU). Networks are saved on
+the CPU: one trained on a GPU runs anywhere, and the planner and `evaluate` run on the CPU. The context network
+(`--arch context`) gains the most; the point network is small and fast on a CPU already.
+
+Install the torch build that matches the generation of the GPU, in the virtual environment, then check that the
+GPU architecture is in the list:
+
+| GPU | Architecture | torch to install | NVIDIA driver |
+| --- | --- | --- | --- |
+| GTX 10xx (e.g. 1050 Ti), GTX 9xx | Pascal `sm_61`, Maxwell | `pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126` | 560.76 or newer |
+| RTX 20xx to 50xx (e.g. 5090) | Turing to Blackwell `sm_75`-`sm_120` | `pip install torch` (CUDA 13 build) | 580 or newer |
+
+```bash
+python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_arch_list())"
+```
+
+The CUDA 13 builds of torch (2.15 and later) have no kernels for Pascal, Maxwell and Volta GPUs: on such a GPU,
+`--device auto` says so and trains on the CPU. TF32 matrix products are enabled on the GPUs that have them
+(Ampere and newer).
+
 ## Related project: vautour
 
 **vautour** is the phone app of the project: a Waze-like navigation screen that guides the pilot along the

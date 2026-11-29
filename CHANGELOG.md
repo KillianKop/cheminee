@@ -8,6 +8,9 @@ The flight package has its own version number (`version` in the JSON, see [docs/
 
 ### Added
 
+- Training on an NVIDIA GPU: `--device auto|cpu|cuda|cuda:N` (`TrainConfig.device`) for `train`, `spatial-cv`
+  and `day-cv`; `auto` checks that the installed torch has kernels for the GPU (Pascal needs the CUDA 12.6
+  build, README 'Training on a GPU'). Networks are saved on the CPU.
 - Context network (`cheminee train --arch context`, `ContextNet`): dilated convolutions over the terrain
   layers averaged to ~150 m see about 2.3 km around each cell; their maps, computed once per DEM, are fed
   to the MLP with the point features. `spatial-cv` / `day-cv` compare it with `--features context:...`.
