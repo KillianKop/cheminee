@@ -194,6 +194,13 @@ Each boundary between two 10 m pixels of which one is forest gives 10 m of edge,
 without data are left out. `tests/test_landcover.py` checks the shares on a known boundary and that the total
 edge length is the length of the boundary.
 
+Result of the spatial cross-validation (section 4.6, same 5 folds, 11740 held-out thermals): with the 9 land
+cover features the network ranks the thermals of unknown ground worse, -0.008 [-0.010, -0.006] (0.834 against
+0.842; top 10 % 54.2 % against 56.6 %), worse in 4 folds out of 5. Like the absolute altitude, the land cover
+lets the network learn what the thermals of its training areas grow on, which does not transfer: in mountains
+the land cover follows the relief, which the network sees already, and the thermal entry point is not the
+ground source. The land cover features stay opt-in.
+
 #### Weather of the day from the model fields
 
 Read from the hourly fields of the forecast model (Open-Meteo; native AROME fields), at the nearest weather
