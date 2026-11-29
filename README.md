@@ -259,6 +259,14 @@ cheminee evaluate $DEM data/igc --model models/local/thermal_net.pt --split test
 Will the network do as well where it was not trained? `spatial-cv` trains it without whole 30 km squares of
 the map and scores it there (docs/model.md, section 4.6); `--features` repeated compares feature sets:
 
+Weather inputs act on how strong the lift is, not on where it is: `day-cv` trains without the flights of some
+days and scores those days (docs/model.md, section 4.7):
+
+```bash
+cheminee day-cv $DEM data/igc --complete-weather --features default \
+  --features default,cloud_low,cloud_mid,cloud_high,clear_sky_index,cape_log,lapse_rate_kkm
+```
+
 ```bash
 cheminee spatial-cv $DEM data/igc --features default --features default,-z_km \
   --background near-track --background-ratio 2 --background-weight 1 --glide-weight 0.3 \

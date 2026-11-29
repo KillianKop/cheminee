@@ -78,6 +78,7 @@ class ThermalDataset:
     feature_names: tuple[str, ...] = ft.DEFAULT_FEATURES  # columns of X
     x_m: np.ndarray | None = None  # (n,) position of the samples, local frame of the DEM
     y_m: np.ndarray | None = None
+    day: np.ndarray | None = None  # (n,) date of the flight (proleptic ordinal): the flights of a day share it
 
     def __len__(self) -> int:
         return len(self.y)
@@ -294,7 +295,7 @@ def build_dataset(terrain: Terrain, igc_paths: list, cfg: DatasetConfig | None =
     t0 = time.perf_counter()
     stack = ft.static_stack(terrain, cfg.feature_names)
     print(f"[dataset] {len(stack)} terrain layers over the DEM in {time.perf_counter() - t0:.0f} s")
-    Xs, ys, ws, gs, ks, pxs, pys = [], [], [], [], [], [], []
+    Xs, ys, ws, gs, ks, pxs, pys, ds_ = [], [], [], [], [], [], [], []
 
     def sample(track, rng, weather):
         return samples_from_track(track, terrain, stack, cfg, rng, weather=weather)
@@ -302,7 +303,7 @@ def build_dataset(terrain: Terrain, igc_paths: list, cfg: DatasetConfig | None =
     flights = iter_flights(terrain, igc_paths, cfg, sample)
     while True:
         try:
-            k, _, _, res = next(flights)
+            k, _, track, res = next(flights)
         except StopIteration as stop:
             skipped, n_sidecar = stop.value
             break
@@ -313,6 +314,7 @@ def build_dataset(terrain: Terrain, igc_paths: list, cfg: DatasetConfig | None =
         ks.append(res[3])
         pxs.append(res[4])
         pys.append(res[5])
+        ds_.append(np.full(len(res[1]), track.date.toordinal()))
     if not Xs:
         raise ValueError("No usable flight: check that the IGC tracks overlap the DEM.")
     ds = ThermalDataset(
@@ -324,6 +326,7 @@ def build_dataset(terrain: Terrain, igc_paths: list, cfg: DatasetConfig | None =
         cfg.feature_names,
         np.concatenate(pxs),
         np.concatenate(pys),
+        np.concatenate(ds_),
     )
     print(
         f"[dataset] {len(Xs)} flights ({skipped} skipped, {n_sidecar} with a weather file), {len(ds)} samples, "

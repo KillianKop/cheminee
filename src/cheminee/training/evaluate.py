@@ -159,7 +159,7 @@ def _flight_task(terrain: Terrain, track, fs, cfg: EvalConfig, flight: int) -> d
     weathers = [q.weather for q in fs.points] if len(fs.points) > 1 else [fs.weather]
     return dict(
         day=track.day_of_year, tiles=tiles, near=near, bins=bins, first=first, lon=lon, lat=lat,
-        weathers=weathers, target=fs.target[keep], weight=fs.weight[keep],
+        weathers=weathers, target=fs.target[keep], weight=fs.weight[keep], kind=fs.kind[keep], flight=flight,
     )  # fmt: skip
 
 
@@ -254,7 +254,7 @@ def evaluate(
     tasks = (_flight_task(terrain, track, fs, cfg, k) for k, _, track, fs in chosen)
     pred = {name: [] for name in models}
     ranks = {name: [] for name in models}  # one array per flight, the same thermals in the same order per model
-    targets, weights = [], []
+    targets, weights, kinds, flights_done = [], [], [], []
     n_fields = n_done = 0
 
     def collect(task, result) -> None:
@@ -265,6 +265,8 @@ def evaluate(
             ranks[name].append(np.asarray(rk[name], dtype=float))
         targets.append(task["target"])
         weights.append(task["weight"])
+        kinds.append(task["kind"])
+        flights_done.append(task["flight"])
         n_fields += nf
         n_done += 1
         if n_done % 10 == 0 or n_done == len(chosen):
@@ -300,6 +302,7 @@ def evaluate(
     return dict(
         scores=scores, n_samples=int(len(y)), n_flights=len(chosen), top_fraction=cfg.top_fraction,
         pred={name: np.concatenate(pred[name]) for name in models}, target=y, weight=w, ranks=ranks,
+        kind=np.concatenate(kinds), flights=flights_done, sizes=[len(t) for t in targets],
     )  # fmt: skip
 
 

@@ -563,6 +563,39 @@ def _dataset_config(args):
     )
 
 
+def cmd_day_cv(args) -> None:
+    """Cross-validation by day of networks: trained without the flights of some days, scored on them."""
+    from .domain import Terrain
+    from .igc import find_igc
+    from .lift import features as ft
+    from .training import TrainConfig
+    from .training.daycv import DayCVConfig, complete_weather, day_cv, print_day_cv
+    from .training.evaluate import EvalConfig
+
+    paths = find_igc(args.igc_dir)
+    variants = {}
+    for spec in args.features or ["default"]:
+        variants[spec.replace(",", "_").replace("-", "no_")] = _feature_list(spec)
+    if args.complete_weather:  # the flights whose weather file has every model field the variants read
+        keys = tuple(
+            dict.fromkeys(ft.WEATHER_HOURLY[n] for v in variants.values() for n in v if n in ft.WEATHER_HOURLY)
+        )
+        before = len(paths)
+        paths = complete_weather(paths, keys)
+        print(f"[day-cv] {len(paths)} of {before} flights have {list(keys)} in their weather file")
+    if not paths:
+        raise SystemExit(f"No usable IGC file in {args.igc_dir}")
+    eval_cfg = EvalConfig(
+        radius_m=args.radius_m, thermals_per_flight=args.thermals_per_flight, glides_per_flight=args.glides_per_flight
+    )
+    result = day_cv(
+        Terrain.from_asc(args.dem), paths, variants, _dataset_config(args),
+        TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed), eval_cfg,
+        DayCVConfig(n_folds=args.folds, seed=args.seed), args.out_dir, args.workers, args.cache_dir,
+    )  # fmt: skip
+    print_day_cv(result)
+
+
 def cmd_spatial_cv(args) -> None:
     """Spatial cross-validation of networks: trained without whole areas of the map, scored on them."""
     from .domain import Terrain
@@ -749,6 +782,34 @@ def main(argv=None) -> None:
     sp.add_argument("--cache-dir", default=os.path.join("data", "cache"))
     _add_dataset_args(sp)
     sp.set_defaults(func=cmd_spatial_cv)
+
+    sp = sub.add_parser(
+        "day-cv", help="train networks without the flights of some days and score them on those days (weather inputs)"
+    )
+    sp.add_argument("dem")
+    sp.add_argument("igc_dir")
+    sp.add_argument("--folds", type=int, default=5)
+    sp.add_argument(
+        "--features",
+        action="append",
+        help="feature set of a variant, as for train (repeat; the first is the reference)",
+    )
+    sp.add_argument(
+        "--complete-weather",
+        action="store_true",
+        help="only the flights whose weather file has every model field the variants read (cloud layers, ...)",
+    )
+    sp.add_argument("--epochs", type=int, default=40)
+    sp.add_argument("--lr", type=float, default=2e-3)
+    sp.add_argument("--seed", type=int, default=0)
+    sp.add_argument("--out-dir", default=os.path.join("models", "local", "day_cv"))
+    sp.add_argument("--radius-m", type=float, default=3000.0)
+    sp.add_argument("--thermals-per-flight", type=int, help="quick: N thermals drawn per flight")
+    sp.add_argument("--glides-per-flight", type=int, help="quick: N low glides drawn per flight")
+    sp.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 4) // 4))
+    sp.add_argument("--cache-dir", default=os.path.join("data", "cache"))
+    _add_dataset_args(sp)
+    sp.set_defaults(func=cmd_day_cv)
 
     sp = sub.add_parser(
         "evaluate", help="compare the analytical lift model and trained networks on the validation flights"

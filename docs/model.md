@@ -177,6 +177,22 @@ is measured on held-out flights (section 4.5).
 | `insolation_since_sunrise_h` | $\int_{sunrise}^{t} \max(\mathbf{n}\cdot\mathbf{s}, 0)\,\mathbb{1}_{lit}\,d\tau$ (h), steps of 15 min | geometric part of Kumar, Skidmore & Knowles (1997) | the ground stores the heat received since the morning |
 | `wind_shelter_rad` | $S_x$ = horizon angle in the direction the synoptic wind comes from (0 below 0.5 m/s) | Winstral, Elder & Davis (2002) | lee of a ridge: sheltered, often turbulent air |
 
+#### Weather of the day from the model fields
+
+Read from the hourly fields of the forecast model (Open-Meteo; native AROME fields), at the nearest weather
+point, at the solar hour of the sample. A weather without them (manual, older weather files) gets the neutral
+value of the last column.
+
+| Feature | Definition | Reference | Without the field |
+|---|---|---|---|
+| `cloud_low`, `cloud_mid`, `cloud_high` | cloud cover of each layer (0-1) | model output | the whole cover as low cloud; 0 |
+| `clear_sky_index` | global radiation / clear-sky radiation $1098 \cos z\, e^{-0.059/\cos z}$ W/m², 0 when the clear-sky value is below 50 W/m² | Haurwitz (1945), as given by Reno, Hansen & Stein (2012) | the sun factor of the analytical model (Kasten & Czeplak) |
+| `cape_log` | $\ln(1 + \text{CAPE})$, CAPE in J/kg | Moncrieff & Miller (1976) | 0 |
+| `lapse_rate_kkm` | $(T_{850} - T_{700}) / (z_{700} - z_{850})$, K/km | standard definition | 6.5 K/km (ICAO standard atmosphere) |
+
+Open-Meteo gives the global radiation as the mean of the preceding hour: it is placed at the middle of that
+hour.
+
 Measured on the 177 validation flights (networks trained on the same samples, only the inputs differ; thermal
 rank, 95 % interval of the paired difference with the 21 first features, bootstrap over the flights):
 
@@ -275,6 +291,12 @@ to fly by.
 - Whiteman, C. D. (2000). *Mountain Meteorology: Fundamentals and Applications*. Oxford University Press.
 - Winstral, A., Elder, K. & Davis, R. E. (2002). Spatial snow modeling of wind-redistributed snow using
   terrain-based parameters. *Journal of Hydrometeorology* 3(5), 524-538.
+- Haurwitz, B. (1945). Insolation in relation to cloudiness and cloud density. *Journal of Meteorology* 2,
+  154-166.
+- Moncrieff, M. W. & Miller, M. J. (1976). The dynamics and simulation of tropical cumulonimbus and squall lines.
+  *Quarterly Journal of the Royal Meteorological Society* 102, 373-394.
+- Reno, M. J., Hansen, C. W. & Stein, J. S. (2012). Global horizontal irradiance clear sky models: implementation
+  and analysis. Sandia National Laboratories, SAND2012-2389.
 - Zakšek, K., Oštir, K. & Kokalj, Ž. (2011). Sky-view factor as a relief visualization technique.
   *Remote Sensing* 3(2), 398-415.
 - Zevenbergen, L. W. & Thorne, C. R. (1987). Quantitative analysis of land surface topography. *Earth Surface
@@ -323,6 +345,40 @@ samples, the main flying site, and is a fold alone: the networks of that fold ne
 
 Reference: Roberts, D. R. et al. (2017). Cross-validation strategies for data with temporal, spatial,
 hierarchical, or phylogenetic structure. *Ecography* 40(8), 913-929.
+
+### 4.7 Weather of the day: cross-validation by day (`training/daycv.py`)
+
+The weather inputs (cloud layers, clear-sky index, CAPE, lapse rate: section 4.3) are the same over the ground
+around a thermal at a given time, so they cannot change its thermal rank: they change how strong the lift is.
+`cheminee day-cv` measures that:
+
+1. The flying days are put in 5 folds with about the same number of flights. All the flights of a day share
+   its weather: a network that trained on one of them would know the day, so a day is never split.
+2. For each fold, the networks are trained without the flights of its days and score every flight of its days.
+3. Scores, pooled over the folds: Pearson r of the predicted and the measured lift index on every measured
+   sample, on the thermal samples only (climb rates) and on the low glides only, and the mean absolute error.
+   The 95 % intervals and the paired differences with the first variant resample the days (bootstrap).
+
+`--complete-weather` keeps the flights whose weather file has every model field the variants read: a weather
+without them gets neutral values, which are not the weather of the day.
+
+Result on the 255 flights (97 days) whose weather file had the model fields, 5 folds of days:
+
+| Model | Pearson r | r, thermals | r, low glides | MAE |
+|---|---|---|---|---|
+| Analytical model | 0.135 [0.116, 0.158] | 0.129 [0.099, 0.162] | 0.148 [0.123, 0.178] | 0.191 |
+| Network, default features | 0.195 [0.174, 0.218] | 0.137 [0.101, 0.182] | 0.237 [0.219, 0.257] | 0.155 |
+| + the 6 weather features | 0.193 [0.175, 0.213] | 0.136 [0.100, 0.179] | 0.235 [0.220, 0.251] | 0.155 |
+
+Paired differences of the weather features: -0.002 [-0.010, +0.006] (all samples), -0.001 [-0.020, +0.017]
+(thermals), +0.000 [-0.001, +0.001] (MAE): no measurable effect. They stay opt-in.
+
+Why: the day explains little of the measured lift in these tracks. The share of the variance of the climb
+rates between days is 8.4 % (1.1 % for the glides); predicting each thermal of a flight by the mean climb of
+the other flights of the same day, a perfect knowledge of the day, gives r = 0.152 on the thermals (0.050 on
+the glides). The network is at 0.137 already, with the weather summary it had (ceiling, instability, cloud
+cover). The rest varies from one thermal to the next within a day. Pilots fly mostly on good days: the days
+that would differ most are not in the tracks.
 
 ## 5. Planner (`planning/planner.py`)
 

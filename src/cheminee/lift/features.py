@@ -54,6 +54,14 @@ HORIZON_DYNAMIC = ("sunlit_now", "insolation_since_sunrise_h", "wind_shelter_rad
 # (manual weather, older weather files): see WEATHER_DEFAULTS
 WEATHER_DYNAMIC = ("cloud_low", "cloud_mid", "cloud_high", "clear_sky_index", "cape_log", "lapse_rate_kkm")
 DYNAMIC_NAMES = BASE_DYNAMIC + HORIZON_DYNAMIC + WEATHER_DYNAMIC
+WEATHER_HOURLY = {  # the Weather.hourly series each weather feature reads
+    "cloud_low": "cloud_low",
+    "cloud_mid": "cloud_mid",
+    "cloud_high": "cloud_high",
+    "clear_sky_index": "shortwave_wm2",
+    "cape_log": "cape_jkg",
+    "lapse_rate_kkm": "lapse_rate_kkm",
+}
 FEATURE_NAMES = STATIC_NAMES + DYNAMIC_NAMES
 BASE_FEATURES = BASE_STATIC + BASE_DYNAMIC  # the 21 features of the first networks
 GEOMORPH = ("tpi_300m_radius", "tpi_2000m_radius", "profile_curvature_km", "plan_curvature_km")

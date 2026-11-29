@@ -8,6 +8,11 @@ The flight package has its own version number (`version` in the JSON, see [docs/
 
 ### Added
 
+- Weather inputs from the model fields, opt-in: `cloud_low`, `cloud_mid`, `cloud_high`, `clear_sky_index`
+  (Haurwitz 1945), `cape_log` and `lapse_rate_kkm` (docs/model.md 4.3); `fetch-weather` and the forecasts
+  ask for the cloud layers and the global radiation, and keep the raw answers (`--payload-cache`).
+- `cheminee day-cv`: cross-validation by day, for the inputs that describe the weather of the day (Pearson r
+  on all samples, on climbs, on glides, MAE; intervals by bootstrap over the days; `--complete-weather`).
 - `cheminee spatial-cv`: spatial cross-validation (Roberts et al. 2017). Networks are trained without whole
   30 km squares of the map (and a 3 km buffer) and scored on them, against the analytical model on the same
   samples; several feature sets on the same folds (`--features`, `-name` removes one). Samples keep their

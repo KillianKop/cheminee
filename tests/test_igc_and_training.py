@@ -397,3 +397,37 @@ def test_best_weights_by_default_and_unweighted_scores(terrain, igc_dir):
     assert (d.background, d.bg_ratio, d.bg_weight, d.glide_weight) == ("near_track", 2.0, 1.0, 0.3)
     res = evaluate(terrain, sorted(igc_dir.glob("*.igc")), {"h": HeuristicLift}, EvalConfig(val_fraction=0.5), d)
     assert np.all(res["weight"] == 1.0)
+
+
+def test_day_folds_keep_each_day_whole():
+    from cheminee.training.daycv import DayCVConfig, assign_day_folds
+
+    days = np.array([1, 1, 1, 2, 3, 3, 4, 5, 5, 5, 6, 7])  # the day of each flight
+    folds = assign_day_folds(days, DayCVConfig(n_folds=3))
+    assert set(folds) == set(days.tolist()) and set(folds.values()) == {0, 1, 2}
+    per_fold = [sum(int(np.sum(days == d)) for d, f in folds.items() if f == k) for k in range(3)]
+    assert max(per_fold) - min(per_fold) <= 1  # 12 flights, about 4 per fold
+
+
+def test_day_cross_validation_scores_held_out_days(terrain, igc_dir, tmp_path):
+    """Every flight is scored once, by networks trained without its day."""
+    from cheminee.lift import features as feats
+    from cheminee.training import DatasetConfig, TrainConfig
+    from cheminee.training.daycv import complete_weather, day_cv
+    from cheminee.training.evaluate import EvalConfig
+
+    paths = sorted(igc_dir.glob("*.igc"))
+    assert complete_weather(paths, ("cloud_low",)) == []  # no weather file has the model fields
+    variants = {"base": feats.BASE_FEATURES, "weather": feats.BASE_FEATURES + feats.WEATHER_DYNAMIC}
+    res = day_cv(
+        terrain, paths, variants, DatasetConfig(), TrainConfig(epochs=2),
+        EvalConfig(tile_m=3000.0, margin_m=1000.0), out_dir=str(tmp_path / "cv"),
+    )  # fmt: skip
+    assert res["reference"] == "base" and set(res["scores"]) == {"heuristic", "base", "weather"}
+    ds = build_dataset(terrain, paths)
+    assert res["n_samples"] == int(np.sum(ds.kind != 2)) and res["n_flights"] == len(np.unique(ds.group))
+    s = res["scores"]["weather"]
+    assert s["pearson_ci"][0] <= s["pearson"] <= s["pearson_ci"][1]
+    assert res["scores"]["base"]["mae_diff_ci"] == (0.0, 0.0)
+    trained = __import__("torch").load(str(tmp_path / "cv" / "fold0_base.pt"), weights_only=True)
+    assert trained["meta"]["fold"] == 0 and trained["feature_names"] == list(feats.BASE_FEATURES)
