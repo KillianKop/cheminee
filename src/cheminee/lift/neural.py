@@ -1,4 +1,5 @@
-"""Neural lift model: a small MLP predicting the lift index from terrain, sun and weather."""
+"""Neural lift models: an MLP on the features of a cell (ThermalNet), and the same with the terrain around it
+(ContextNet)."""
 
 from __future__ import annotations
 
@@ -37,16 +38,78 @@ class ThermalNet(nn.Module):
         return self.body((x - self.mean) / self.std).squeeze(-1)
 
 
-def save_checkpoint(path: str, model: ThermalNet, hidden: tuple[int, ...], meta: dict, feature_names=None) -> None:
-    torch.save(
-        {
-            "state_dict": model.state_dict(),
-            "hidden": list(hidden),
-            "feature_names": list(feature_names or model.feature_names),
-            "meta": meta,
-        },
-        path,
-    )
+class ContextNet(nn.Module):
+    """The point features of a cell, plus what a small convolutional network makes of the terrain around it.
+
+    The context is the terrain layers ft.CONTEXT_LAYERS averaged over blocks of about 150 m; dilated 3 x 3
+    convolutions (dilations 1, 2, 4, 8: a reach of 15 blocks, about 2.3 km) turn it into `channels` maps, sampled
+    bilinearly at the cell and given to the MLP with the point features. The context depends on the terrain
+    only, so its maps are computed once per DEM; sun, weather and time stay in the point features."""
+
+    arch = "context"
+
+    def __init__(
+        self,
+        feature_names,
+        hidden: tuple[int, ...] = (64, 64, 32),
+        channels: int = 16,
+        dilations: tuple[int, ...] = (1, 2, 4, 8),
+        factor: int = 5,
+    ):
+        super().__init__()
+        self.feature_names = ft.check_names(feature_names)
+        missing = [n for n in ft.CONTEXT_LAYERS if n not in ft.static_layers(self.feature_names)]
+        if missing:
+            raise ValueError(f"ContextNet: the point features must hold the context layers {missing}")
+        self.hidden, self.channels, self.dilations, self.factor = tuple(hidden), channels, tuple(dilations), factor
+        convs, c_in = [], len(ft.CONTEXT_LAYERS)
+        for d in self.dilations:
+            convs += [nn.Conv2d(c_in, channels, 3, padding=d, dilation=d), nn.SiLU()]
+            c_in = channels
+        self.context = nn.Sequential(*convs)
+        layers, n_in = [], len(self.feature_names) + channels
+        for n_out in self.hidden:
+            layers += [nn.Linear(n_in, n_out), nn.SiLU()]
+            n_in = n_out
+        layers.append(nn.Linear(n_in, 1))
+        self.body = nn.Sequential(*layers)
+        n = len(self.feature_names)
+        self.register_buffer("mean", torch.zeros(n))
+        self.register_buffer("std", torch.ones(n))
+        self.register_buffer("cmean", torch.zeros(len(ft.CONTEXT_LAYERS)))
+        self.register_buffer("cstd", torch.ones(len(ft.CONTEXT_LAYERS)))
+
+    def reach_cells(self) -> int:
+        """Farthest DEM cell, along a row or a column, a context map looks at."""
+        return (sum(self.dilations) + 1) * self.factor
+
+    def embed(self, ctx: torch.Tensor) -> torch.Tensor:
+        """(1, channels, hc, wc) context maps of a (n_context_layers, hc, wc) context grid."""
+        return self.context(((ctx - self.cmean[:, None, None]) / self.cstd[:, None, None])[None])
+
+    def forward(self, x: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+        """Logits from point features (n, n_features) and the context maps sampled at the points (n, channels)."""
+        return self.body(torch.cat([(x - self.mean) / self.std, context], dim=1)).squeeze(-1)
+
+
+def sample_context(maps: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
+    """(n, channels) bilinear samples of context maps (1, channels, hc, wc) at ft.context_coords (n, 2)."""
+    grid = coords.view(1, -1, 1, 2)
+    return nn.functional.grid_sample(maps, grid, mode="bilinear", padding_mode="border", align_corners=False)[
+        0, :, :, 0
+    ].T
+
+
+def save_checkpoint(path: str, model: nn.Module, hidden: tuple[int, ...], meta: dict, feature_names=None) -> None:
+    ckpt = {
+        "state_dict": model.state_dict(),
+        "hidden": list(hidden),
+        "feature_names": list(feature_names or model.feature_names),
+        "meta": meta,
+    }
+    if isinstance(model, ContextNet):
+        ckpt.update(arch="context", channels=model.channels, dilations=list(model.dilations), factor=model.factor)
+    torch.save(ckpt, path)
 
 
 def load_checkpoint(path: str) -> tuple[ThermalNet, dict]:
@@ -57,7 +120,10 @@ def load_checkpoint(path: str) -> tuple[ThermalNet, dict]:
         names = ft.check_names(ckpt["feature_names"])
     except ValueError as exc:
         raise ValueError(f"Checkpoint {path} was trained with another feature set: {exc}") from None
-    model = ThermalNet(len(names), tuple(ckpt["hidden"]), names)
+    if ckpt.get("arch") == "context":
+        model = ContextNet(names, tuple(ckpt["hidden"]), ckpt["channels"], tuple(ckpt["dilations"]), ckpt["factor"])
+    else:
+        model = ThermalNet(len(names), tuple(ckpt["hidden"]), names)
     model.load_state_dict(ckpt["state_dict"])
     return model.eval(), ckpt["meta"]
 
@@ -74,6 +140,13 @@ class NeuralLift:
             static = ft.static_stack(terrain, self.names).reshape(len(ft.static_layers(self.names)), -1).T
         self.static = static
         self.sigma = smooth_m / terrain.dy
+        self.maps = None
+        if isinstance(model, ContextNet):  # context maps of this DEM (window), once
+            layers = ft.static_layers(self.names)
+            grid = static.T.reshape(len(layers), terrain.ny, terrain.nx)
+            ctx = ft.context_grid(grid, layers, model.factor)
+            with torch.no_grad():
+                self.maps = model.embed(torch.from_numpy(ctx))
 
     @classmethod
     def from_checkpoint(cls, terrain: Terrain, params: Params, path: str) -> NeuralLift:
@@ -94,7 +167,16 @@ class NeuralLift:
         x = ft.assemble(
             self.static[cells], p.day_of_year, p.to_utc(hour_local), t.lat_mid, t.lon_mid, p.weather, self.names
         )
-        out = torch.cat([torch.sigmoid(self.model(chunk)) for chunk in torch.from_numpy(x).split(8192)])
+        if self.maps is None:
+            out = torch.cat([torch.sigmoid(self.model(chunk)) for chunk in torch.from_numpy(x).split(8192)])
+        else:
+            idx = np.arange(t.ny * t.nx)[cells]
+            coords = ft.context_coords(idx // t.nx, idx % t.nx, self.model.factor, self.maps.shape[2:])
+            parts = []
+            for a in range(0, len(idx), 8192):
+                ctx = sample_context(self.maps, torch.from_numpy(coords[a : a + 8192]))
+                parts.append(torch.sigmoid(self.model(torch.from_numpy(x[a : a + 8192]), ctx)))
+            out = torch.cat(parts)
         lift = np.zeros(t.ny * t.nx, dtype=np.float32)
         lift[cells] = out.numpy()
         return np.clip(ndimage.gaussian_filter(lift.reshape(t.ny, t.nx), self.sigma), 0, 1).astype(np.float32)
@@ -116,6 +198,11 @@ class NeuralFactory:
     @property
     def feature_names(self) -> tuple[str, ...]:
         return self._net().feature_names
+
+    def context_reach_m(self, terrain: Terrain) -> float:
+        """How far the network looks around a cell (0 for a point network): margin of an evaluation window."""
+        net = self._net()
+        return net.reach_cells() * max(terrain.dx, terrain.dy) if isinstance(net, ContextNet) else 0.0
 
     def _net(self) -> ThermalNet:
         if self.path not in self._nets:

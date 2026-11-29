@@ -224,6 +224,7 @@ checkpoint records the options (`meta.dataset`).
 | `--background-weight` | `1.0` | weight of a background sample (a thermal sample weighs 1) |
 | `--background-ratio` | `2.0` | background samples drawn per thermal sample |
 | `--glide-weight` | `0.3` | weight of a low glide sample; glides outnumber thermal samples about 15 to 1 |
+| `--arch` | `mlp` | `mlp`: the features of the cell; `context`: plus a convolutional network over the terrain within ~2 km |
 | `--features` | `default` | network inputs: `default` (21 base without the absolute altitude, + 4 landform features), `base`, `all`, names separated by commas, `-name` removes one |
 
 `train` prints the *thermal AUC* of the validation flights: the probability that a thermal sample scores above
@@ -269,7 +270,7 @@ cheminee day-cv $DEM data/igc --complete-weather --features default \
 ```
 
 ```bash
-cheminee spatial-cv $DEM data/igc --features default --features default,-z_km \
+cheminee spatial-cv $DEM data/igc --features default --features context:default \
   --background near-track --background-ratio 2 --background-weight 1 --glide-weight 0.3 \
   --thermals-per-flight 5 --glides-per-flight 3
 ```

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from cheminee.config import Params
-from cheminee.igc import detect_thermals, estimate_wind, find_igc, read_igc, synthetic, write_igc
+from cheminee.igc import detect_thermals, estimate_wind, find_igc, read_igc, write_igc
 from cheminee.lift import features as ft
 from cheminee.lift.neural import NeuralLift, load_checkpoint
 from cheminee.training import TrainConfig, build_dataset, train
@@ -19,15 +19,6 @@ def same_scores(a: dict, b: dict, abs_tol: float | None = None) -> bool:
         expected = value if isinstance(value, str) else pytest.approx(value, abs=abs_tol, nan_ok=True)
         assert b[key] == expected, key
     return True
-
-
-@pytest.fixture(scope="module")
-def igc_dir(terrain, tmp_path_factory):
-    out = tmp_path_factory.mktemp("igc")
-    cfg = synthetic.SyntheticConfig(n_nodes=30, node_spacing_m=600.0, vary_weather=False)
-    paths = synthetic.generate(terrain, str(out), 8, seed=3, cfg=cfg)
-    assert len(paths) == 8
-    return out
 
 
 def test_igc_roundtrip(igc_dir, tmp_path):

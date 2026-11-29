@@ -199,3 +199,136 @@ def plot_report(history: dict, path: str) -> None:
     fig.savefig(path, dpi=110)
     plt.close(fig)
     print(f"[train] report saved to {path}")
+
+
+@dataclass
+class ContextConfig:
+    """Training of a ContextNet: the context maps are recomputed over the whole DEM at every step, which costs
+    the same whatever the number of samples of the step: large batches."""
+
+    channels: int = 16
+    dilations: tuple[int, ...] = (1, 2, 4, 8)
+    batch_size: int = 65536
+    epochs: int = 60
+    lr: float = 3e-3
+    patience: int = 10
+
+
+def train_context(
+    ds: ThermalDataset,
+    terrain,
+    cfg: TrainConfig | None = None,
+    ccfg: ContextConfig | None = None,
+    out_path: str | None = None,
+    extra_meta: dict | None = None,
+):
+    """Train a ContextNet on a dataset with the sample positions (ds.x_m, ds.y_m) over `terrain`. Same split,
+    loss, early stopping and checkpoint meta as `train`. Returns (model, history)."""
+    import time
+
+    from ..lift import features as ft
+    from ..lift.neural import ContextNet, sample_context
+
+    cfg, ccfg = cfg or TrainConfig(), ccfg or ContextConfig()
+    if ds.x_m is None:
+        raise ValueError("train_context needs the positions of the samples (build_dataset keeps them)")
+    torch.manual_seed(cfg.seed)
+    t0 = time.perf_counter()
+    factor = ft.context_factor(terrain)
+    layers = ft.static_layers(ds.feature_names)
+    ctx = ft.context_grid(ft.static_stack(terrain, ds.feature_names), layers, factor)
+    rows, cols = terrain.xy_to_rowcol(ds.x_m, ds.y_m)
+    coords = torch.from_numpy(ft.context_coords(rows, cols, factor, ctx.shape[1:]))
+    ctx_t = torch.from_numpy(ctx)
+    tr, va = split_by_flight(ds, cfg.val_fraction, cfg.seed, cfg.test_fraction)
+    X, y, w = (torch.from_numpy(a) for a in (ds.X, ds.y, ds.w))
+    model = ContextNet(ds.feature_names, cfg.hidden, ccfg.channels, ccfg.dilations, factor)
+    model.mean.copy_(X[tr].mean(dim=0))
+    model.std.copy_(X[tr].std(dim=0).clamp_min(1e-6))
+    model.cmean.copy_(ctx_t.mean(dim=(1, 2)))
+    model.cstd.copy_(ctx_t.std(dim=(1, 2)).clamp_min(1e-6))
+    opt = torch.optim.AdamW(model.parameters(), lr=ccfg.lr, weight_decay=cfg.weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, ccfg.epochs)
+    tr_idx, va_idx = torch.from_numpy(np.flatnonzero(tr)), torch.from_numpy(np.flatnonzero(va))
+    va_kind = ds.kind[va] if ds.kind is not None else np.full(int(va.sum()), -1)
+
+    def logits_of(idx, maps):
+        return torch.cat([model(X[b], sample_context(maps, coords[b])) for b in idx.split(65536)])
+
+    def loss_of(idx, logits):
+        per = nn.functional.binary_cross_entropy_with_logits(logits, y[idx], reduction="none")
+        return (per * w[idx]).sum() / w[idx].sum()
+
+    history = {"train_loss": [], "val_loss": [], "val_auc": []}
+    best, best_state, stale = np.inf, None, 0
+    print(
+        f"[train] context network: {len(tr_idx)} train / {len(va_idx)} validation samples, context "
+        f"{ctx.shape[1]}x{ctx.shape[2]} blocks of {factor} cells, reach {model.reach_cells()} cells, "
+        f"{sum(p.numel() for p in model.parameters())} parameters"
+    )
+    for epoch in range(ccfg.epochs):
+        model.train()
+        perm = tr_idx[torch.randperm(len(tr_idx))]
+        total = 0.0
+        for batch in perm.split(ccfg.batch_size):
+            opt.zero_grad()
+            maps = model.embed(ctx_t)
+            loss = loss_of(batch, model(X[batch], sample_context(maps, coords[batch])))
+            loss.backward()
+            opt.step()
+            total += loss.item() * len(batch)
+        sched.step()
+        model.eval()
+        with torch.no_grad():
+            maps = model.embed(ctx_t)
+            logits = logits_of(va_idx, maps)
+            val_loss = loss_of(va_idx, logits).item()
+        history["train_loss"].append(total / len(tr_idx))
+        history["val_loss"].append(val_loss)
+        history["val_auc"].append(thermal_auc(logits.numpy(), va_kind))
+        if epoch % 5 == 0 or epoch == ccfg.epochs - 1:
+            print(
+                f"[train] epoch {epoch + 1:3d}  train {history['train_loss'][-1]:.4f}  val {val_loss:.4f}  "
+                f"thermal AUC {history['val_auc'][-1]:.3f}  ({time.perf_counter() - t0:.0f} s)"
+            )
+        if val_loss < best - 1e-5:
+            best, stale = val_loss, 0
+            best_state = {k: v.clone() for k, v in model.state_dict().items()}
+        else:
+            stale += 1
+            if stale >= ccfg.patience:
+                print(f"[train] early stopping at epoch {epoch + 1}")
+                break
+    model.load_state_dict(best_state)
+    model.eval()
+    with torch.no_grad():
+        pred = torch.sigmoid(logits_of(va_idx, model.embed(ctx_t))).numpy()
+    y_val, w_val = ds.y[va], ds.w[va]
+    history.update(
+        val_pred=pred,
+        val_target=y_val,
+        val_weight=w_val,
+        best_val_loss=float(best),
+        val_pearson=float(np.corrcoef(pred, y_val)[0, 1]) if np.std(pred) > 0 and np.std(y_val) > 0 else float("nan"),
+        val_mae=float(np.average(np.abs(pred - y_val), weights=w_val)),
+        val_thermal_auc=thermal_auc(pred, va_kind),
+    )
+    print(
+        f"[train] best val loss {best:.4f} | Pearson r {history['val_pearson']:.3f} | "
+        f"weighted MAE {history['val_mae']:.3f} | thermal AUC {history['val_thermal_auc']:.3f} "
+        f"({time.perf_counter() - t0:.0f} s)"
+    )
+    if out_path:
+        meta = {
+            "config": {k: (list(v) if isinstance(v, tuple) else v) for k, v in asdict(cfg).items()},
+            "context": {k: (list(v) if isinstance(v, tuple) else v) for k, v in asdict(ccfg).items()},
+            "n_train": int(tr.sum()),
+            "n_val": int(va.sum()),
+            "best_val_loss": float(best),
+            "val_pearson": history["val_pearson"],
+            "val_thermal_auc": history["val_thermal_auc"],
+            **(extra_meta or {}),
+        }
+        save_checkpoint(out_path, model, cfg.hidden, meta, ds.feature_names)
+        print(f"[train] checkpoint saved to {out_path}")
+    return model, history

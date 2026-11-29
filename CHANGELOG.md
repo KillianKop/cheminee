@@ -8,6 +8,9 @@ The flight package has its own version number (`version` in the JSON, see [docs/
 
 ### Added
 
+- Context network (`cheminee train --arch context`, `ContextNet`): dilated convolutions over the terrain
+  layers averaged to ~150 m see about 2.3 km around each cell; their maps, computed once per DEM, are fed
+  to the MLP with the point features. `spatial-cv` / `day-cv` compare it with `--features context:...`.
 - Land cover: `--landcover DIR` reads the ESA WorldCover 2021 tiles over the DEM (no new dependency: the
   GeoTIFF blocks are decoded with zlib) and resamples the classes onto the cells by area
   (`landcover/worldcover.py`, `Terrain.landcover`). Network features, opt-in until evaluated: shares of

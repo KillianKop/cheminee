@@ -76,8 +76,10 @@ def spatial_cv(
     out_dir: str = os.path.join("models", "local", "spatial_cv"),
     workers: int = 1,
     cache_dir: str | None = None,
+    archs: dict[str, str] | None = None,
 ) -> dict:
-    """Train and score every variant (name -> feature names) on every fold; returns the scores of each fold and
+    """Train and score every variant (name -> feature names; `archs`: name -> "mlp" or "context") on every fold;
+    returns the scores of each fold and
     the scores pooled over the folds (every held-out sample once), with the analytical model as reference."""
     from ..lift import HeuristicLift
     from ..lift import features as ft
@@ -113,7 +115,12 @@ def spatial_cv(
             path = os.path.join(out_dir, f"fold{k}_{name}.pt")
             meta = {"dataset": asdict(replace(data_cfg, features=tuple(feats))), "spatial_cv": asdict(cfg), "fold": k}
             print(f"[spatial] fold {k + 1}/{cfg.n_folds} {name}: {int(train_mask.sum())} training samples")
-            train(sub, replace(train_cfg, test_fraction=0.0), path, extra_meta=meta)
+            if (archs or {}).get(name, "mlp") == "context":
+                from .train import train_context
+
+                train_context(sub, terrain, replace(train_cfg, test_fraction=0.0), None, path, meta)
+            else:
+                train(sub, replace(train_cfg, test_fraction=0.0), path, extra_meta=meta)
             models[name] = NeuralFactory(path)
 
         def keep(x, y, k=k):

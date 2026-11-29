@@ -104,6 +104,50 @@ CLEAR_SKY_MIN_WM2 = 50.0  # below (sun within a few degrees of the horizon) the 
 ISA_LAPSE_KKM = 6.5  # lapse rate of the ICAO standard atmosphere, when a weather has no sounding
 
 
+# Context of a cell for the convolutional network (lift/neural.py ContextNet): the terrain layers below, averaged
+# over blocks of about CONTEXT_RES_M (no absolute altitude: it does not transfer to other areas)
+CONTEXT_LAYERS = (
+    "slope_rad",
+    "normal_east",
+    "normal_north",
+    "tpi_100m",
+    "uphill_east",
+    "uphill_north",
+    "tpi_300m_radius",
+    "tpi_2000m_radius",
+    "profile_curvature_km",
+    "plan_curvature_km",
+)
+CONTEXT_RES_M = 150.0
+
+
+def context_factor(terrain: Terrain) -> int:
+    """DEM cells per side of a context block (about CONTEXT_RES_M)."""
+    return max(1, int(round(CONTEXT_RES_M / terrain.dy)))
+
+
+def context_grid(stack: np.ndarray, layers: tuple[str, ...], factor: int) -> np.ndarray:
+    """(len(CONTEXT_LAYERS), ceil(ny / factor), ceil(nx / factor)) block means of the context layers of a static
+    stack (n_layers, ny, nx); the last blocks are padded with the edge values."""
+    missing = [n for n in CONTEXT_LAYERS if n not in layers]
+    if missing:
+        raise ValueError(f"the context needs the terrain layers {missing}")
+    grids = stack[[layers.index(n) for n in CONTEXT_LAYERS]]
+    _, ny, nx = grids.shape
+    hc, wc = -(-ny // factor), -(-nx // factor)
+    padded = np.pad(grids, ((0, 0), (0, hc * factor - ny), (0, wc * factor - nx)), mode="edge")
+    return padded.reshape(len(CONTEXT_LAYERS), hc, factor, wc, factor).mean(axis=(2, 4)).astype(np.float32)
+
+
+def context_coords(rows, cols, factor: int, shape: tuple[int, int]) -> np.ndarray:
+    """(n, 2) coordinates of DEM cells (fractional row, col; integers are cell centres) in the context grid of
+    `shape` (hc, wc), normalised to [-1, 1] as torch grid_sample(align_corners=False) wants them: (x, y)."""
+    hc, wc = shape
+    u = (np.asarray(cols, dtype=np.float64) + 0.5) / factor / wc * 2.0 - 1.0
+    v = (np.asarray(rows, dtype=np.float64) + 0.5) / factor / hc * 2.0 - 1.0
+    return np.stack([u, v], axis=1).astype(np.float32)
+
+
 def check_names(names) -> tuple[str, ...]:
     names = tuple(names)
     unknown = [n for n in names if n not in FEATURE_NAMES]

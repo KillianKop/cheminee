@@ -92,6 +92,7 @@ def day_cv(
     out_dir: str = os.path.join("models", "local", "day_cv"),
     workers: int = 1,
     cache_dir: str | None = None,
+    archs: dict[str, str] | None = None,
 ) -> dict:
     """Train and score every variant (name -> feature names) on every fold of days; returns the pooled scores
     with 95 % intervals, and the paired differences with the first variant (bootstrap over the days)."""
@@ -125,7 +126,12 @@ def day_cv(
             path = os.path.join(out_dir, f"fold{k}_{name}.pt")
             meta = {"dataset": asdict(replace(data_cfg, features=tuple(feats))), "day_cv": asdict(cfg), "fold": k}
             print(f"[day-cv] fold {k + 1}/{cfg.n_folds} {name}: {len(np.unique(sub.group))} training flights")
-            train(sub, replace(train_cfg, test_fraction=0.0), path, extra_meta=meta)
+            if (archs or {}).get(name, "mlp") == "context":
+                from .train import train_context
+
+                train_context(sub, terrain, replace(train_cfg, test_fraction=0.0), None, path, meta)
+            else:
+                train(sub, replace(train_cfg, test_fraction=0.0), path, extra_meta=meta)
             models[name] = NeuralFactory(path)
         res = evaluate(terrain, igc_paths, models, eval_cfg, data_cfg, workers, held, cache_dir=cache_dir)
         for name in models:

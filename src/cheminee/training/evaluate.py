@@ -233,7 +233,8 @@ def evaluate(
     t0 = time.perf_counter()
     shared = _share_static(terrain, models, cache_dir) if cache_dir else False
     if cfg.margin_m is None:  # shared layers are exact up to the window edge: the ranking disc is enough
-        cfg = replace(cfg, margin_m=cfg.radius_m + (0.0 if shared else TERRAIN_REACH_M))
+        context = max([f.context_reach_m(terrain) for f in models.values() if hasattr(f, "context_reach_m")] + [0.0])
+        cfg = replace(cfg, margin_m=cfg.radius_m + max(context, 0.0 if shared else TERRAIN_REACH_M))
     if validation is not None:  # recorded by train: read the validation flights only
         val = set(int(k) for k in validation)
         chosen = list(iter_flights(terrain, igc_paths, data_cfg, only=val))[: cfg.max_flights]

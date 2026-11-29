@@ -594,6 +594,20 @@ def _dataset_config(args):
     )
 
 
+def _variants(specs) -> tuple[dict, dict]:
+    """Variants of spatial-cv / day-cv: `[context:]features` (see train --features) -> (name -> feature names,
+    name -> architecture)."""
+    variants, archs = {}, {}
+    for spec in specs or ["default"]:
+        arch, _, features = spec.rpartition(":")
+        arch = arch or "mlp"
+        if arch not in ("mlp", "context"):
+            raise SystemExit(f"--features {spec!r}: architecture 'mlp' or 'context'")
+        name = (f"{arch}_" if arch != "mlp" else "") + features.replace(",", "_").replace("-", "no_")
+        variants[name], archs[name] = _feature_list(features), arch
+    return variants, archs
+
+
 def cmd_day_cv(args) -> None:
     """Cross-validation by day of networks: trained without the flights of some days, scored on them."""
     from .igc import find_igc
@@ -603,9 +617,7 @@ def cmd_day_cv(args) -> None:
     from .training.evaluate import EvalConfig
 
     paths = find_igc(args.igc_dir)
-    variants = {}
-    for spec in args.features or ["default"]:
-        variants[spec.replace(",", "_").replace("-", "no_")] = _feature_list(spec)
+    variants, archs = _variants(args.features)
     if args.complete_weather:  # the flights whose weather file has every model field the variants read
         keys = tuple(
             dict.fromkeys(ft.WEATHER_HOURLY[n] for v in variants.values() for n in v if n in ft.WEATHER_HOURLY)
@@ -621,7 +633,7 @@ def cmd_day_cv(args) -> None:
     result = day_cv(
         _load_terrain(args), paths, variants, _dataset_config(args),
         TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed), eval_cfg,
-        DayCVConfig(n_folds=args.folds, seed=args.seed), args.out_dir, args.workers, args.cache_dir,
+        DayCVConfig(n_folds=args.folds, seed=args.seed), args.out_dir, args.workers, args.cache_dir, archs,
     )  # fmt: skip
     print_day_cv(result)
 
@@ -636,10 +648,7 @@ def cmd_spatial_cv(args) -> None:
     paths = find_igc(args.igc_dir)
     if not paths:
         raise SystemExit(f"No IGC file found in {args.igc_dir}")
-    variants = {}
-    for spec in args.features or ["default"]:
-        name = spec.replace(",", "_").replace("-", "no_")
-        variants[name] = _feature_list(spec)
+    variants, archs = _variants(args.features)
     eval_cfg = EvalConfig(
         radius_m=args.radius_m, thermals_per_flight=args.thermals_per_flight, glides_per_flight=args.glides_per_flight
     )
@@ -649,7 +658,7 @@ def cmd_spatial_cv(args) -> None:
     result = spatial_cv(
         _load_terrain(args), paths, variants, _dataset_config(args),
         TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed), eval_cfg, cfg, args.out_dir, args.workers,
-        args.cache_dir,
+        args.cache_dir, archs,
     )  # fmt: skip
     print_pooled(result, eval_cfg)
 
@@ -666,7 +675,8 @@ def cmd_train(args) -> None:
     if not paths:
         raise SystemExit(f"No IGC file found in {args.igc_dir}")
     data_cfg = _dataset_config(args)
-    dataset = build_dataset(_load_terrain(args), paths, data_cfg)
+    terrain = _load_terrain(args)
+    dataset = build_dataset(terrain, paths, data_cfg)
     cfg = TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed)
     validation = dict(  # lets `evaluate` read the validation flights only (indices and a fingerprint, no names)
         flights=sorted(int(k) for k in validation_flights(dataset.group, cfg.val_fraction, cfg.seed)),
@@ -674,7 +684,13 @@ def cmd_train(args) -> None:
         n_paths=len(paths),
         paths_sha256=flights_fingerprint(paths),
     )
-    _, history = train(dataset, cfg, args.out, extra_meta={"dataset": asdict(data_cfg), "validation": validation})
+    extra = {"dataset": asdict(data_cfg), "validation": validation}
+    if args.arch == "context":
+        from .training.train import train_context
+
+        _, history = train_context(dataset, terrain, cfg, None, args.out, extra)
+    else:
+        _, history = train(dataset, cfg, args.out, extra_meta=extra)
     if args.report:
         plot_report(history, args.report)
 
@@ -780,6 +796,12 @@ def main(argv=None) -> None:
     sp.add_argument("--lr", type=float, default=2e-3)
     sp.add_argument("--seed", type=int, default=0)
     sp.add_argument("--report", help="save a training report figure (PNG)")
+    sp.add_argument(
+        "--arch",
+        choices=("mlp", "context"),
+        default="mlp",
+        help="mlp: the features of the cell; context: plus a convolutional network over the terrain around it",
+    )
     _add_dataset_args(sp)
     sp.add_argument(
         "--features",

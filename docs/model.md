@@ -249,6 +249,24 @@ The checkpoint records the validation and test flight indices (`meta.validation`
 the validation flights makes the winner's validation score a little optimistic; the test flights, never used
 to choose, are not.
 
+#### Context network (`--arch context`, `lift/neural.py` ContextNet)
+
+The MLP sees a cell through its features only. The context network adds what a small convolutional network
+makes of the terrain around the cell:
+
+1. Context grid: the terrain layers `CONTEXT_LAYERS` (slope, normal, topographic positions at 600 m, 300 m and
+   2 km, curvatures, breeze direction; no absolute altitude) averaged over blocks of about 150 m (5 cells of
+   COP30, `lift/features.py` `context_grid`).
+2. Four 3 x 3 convolutions with dilations 1, 2, 4 and 8 (SiLU), 16 maps: each map looks 15 blocks around a
+   block, about 2.3 km.
+3. The maps are sampled bilinearly at the centre of the cell (`context_coords`, the same for training and
+   inference) and given to the MLP with the point features.
+
+The context depends on the terrain only: its maps are computed once per DEM, while the sun, the weather and the
+time stay in the point features. Training recomputes the maps over the whole DEM at every step, which costs the
+same whatever the number of samples of the step: batches of 65,536 samples (`ContextConfig`). An evaluation
+window gets a margin of the reach of the network on top of the ranking disc.
+
 ### 4.5 Evaluation (`training/evaluate.py`)
 
 `cheminee evaluate` rebuilds the samples of the flights held out by `train` (same order, same split) and asks

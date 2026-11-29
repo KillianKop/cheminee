@@ -36,3 +36,15 @@ def synthetic_landcover(z: np.ndarray) -> dict:
 @pytest.fixture
 def params() -> Params:
     return Params(n_nodes=30, node_spacing_m=600.0, weather=Weather(breeze_kmh=0.0))
+
+
+@pytest.fixture(scope="session")
+def igc_dir(terrain, tmp_path_factory):
+    """Eight synthetic IGC flights over the analytic terrain (shared by the training and evaluation tests)."""
+    from cheminee.igc import synthetic
+
+    out = tmp_path_factory.mktemp("igc")
+    cfg = synthetic.SyntheticConfig(n_nodes=30, node_spacing_m=600.0, vary_weather=False)
+    paths = synthetic.generate(terrain, str(out), 8, seed=3, cfg=cfg)
+    assert len(paths) == 8
+    return out
