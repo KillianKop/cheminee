@@ -23,6 +23,10 @@ data/dem/sample/*
 !data/igc/
 data/igc/*
 !data/igc/README.md
+# data/landcover/: ESA WorldCover tiles (CC BY 4.0, large); only its README is versioned
+!data/landcover/
+data/landcover/*
+!data/landcover/README.md
 # safety net: never version an IGC track, wherever it is
 *.[iI][gG][cC]
 

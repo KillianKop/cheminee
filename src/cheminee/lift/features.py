@@ -32,7 +32,21 @@ TERRAIN_STATIC = (
     "plan_curvature_km",  # 1/km, > 0 convex along the contour (spur, ridge)
     "sky_view_factor",
 )
-STATIC_NAMES = BASE_STATIC + TERRAIN_STATIC
+# Land cover (ESA WorldCover 2021, landcover/worldcover.py): share of the cell, or of a 300 m disc, covered by a
+# group of classes (PLAND of FRAGSTATS, McGarigal & Marks 1995), and forest edge density (ED, hm per hectare)
+LANDCOVER_STATIC = (
+    "lc_forest_cell",
+    "lc_bare_cell",
+    "lc_forest_300m",
+    "lc_open_300m",
+    "lc_bare_300m",
+    "lc_crop_300m",
+    "lc_built_300m",
+    "lc_water_300m",
+    "lc_forest_edge_300m",
+)
+LANDCOVER_RADIUS_M = 300.0
+STATIC_NAMES = BASE_STATIC + TERRAIN_STATIC + LANDCOVER_STATIC
 BASE_DYNAMIC = (
     "insolation_now",
     "insolation_1h_ago",
@@ -102,7 +116,7 @@ def static_layers(names=FEATURE_NAMES) -> tuple[str, ...]:
     """Layers of the static stack for these features: the base terrain layers (the dynamic features use them),
     the new terrain features asked for, and the horizon angles if a feature needs them."""
     names = check_names(names)
-    layers = BASE_STATIC + tuple(n for n in TERRAIN_STATIC if n in names)
+    layers = BASE_STATIC + tuple(n for n in TERRAIN_STATIC + LANDCOVER_STATIC if n in names)
     if any(n in names for n in HORIZON_DYNAMIC):
         layers += HORIZON_LAYERS
     return layers
@@ -153,10 +167,22 @@ def _fill_layers(terrain: Terrain, layers: tuple[str, ...], out: np.ndarray) -> 
             out[k] = terrain.curvatures(CURVATURE_SMOOTH_M)[0] * 1000.0
         elif name == "plan_curvature_km":
             out[k] = terrain.curvatures(CURVATURE_SMOOTH_M)[1] * 1000.0
+        elif name in LANDCOVER_STATIC:
+            out[k] = _landcover_layer(terrain, name)
         elif name == "sky_view_factor":
             out[k] = terrain.sky_view_factor(N_AZIMUTHS, HORIZON_M, horizon)
         else:  # horizon_kk
             out[k] = horizon[int(name[-2:])]
+
+
+def _landcover_layer(terrain: Terrain, name: str) -> np.ndarray:
+    lc = terrain.landcover
+    if lc is None:
+        raise ValueError(f"feature {name} needs the land cover of the DEM: pass --landcover (data/landcover)")
+    group, scale = name[3:].rsplit("_", 1)  # lc_<group>_<cell|300m>
+    if group == "forest_edge":
+        return terrain.disc_mean(lc["forest_edge_m_per_ha"], LANDCOVER_RADIUS_M) / 100.0
+    return lc[group] if scale == "cell" else terrain.disc_mean(lc[group], LANDCOVER_RADIUS_M)
 
 
 def sample_static(terrain: Terrain, stack: np.ndarray, x, y) -> np.ndarray:

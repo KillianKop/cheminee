@@ -121,6 +121,7 @@ points take about twice as long as 3 on the sample DEM.
 
 | Option | Effect |
 |---|---|
+| `--landcover DIR` | ESA WorldCover tiles over the DEM (`data/landcover`), needed by networks trained with land cover features |
 | `--weather-points N` | forecast at N points, the takeoff included (1 to 10, default 3) |
 | `--weather-point LON LAT` | place point 2 yourself; repeat it for points 3, 4... (the others stay automatic) |
 

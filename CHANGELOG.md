@@ -8,6 +8,11 @@ The flight package has its own version number (`version` in the JSON, see [docs/
 
 ### Added
 
+- Land cover: `--landcover DIR` reads the ESA WorldCover 2021 tiles over the DEM (no new dependency: the
+  GeoTIFF blocks are decoded with zlib) and resamples the classes onto the cells by area
+  (`landcover/worldcover.py`, `Terrain.landcover`). Network features, opt-in until evaluated: shares of
+  forest, low vegetation, bare ground, crops, built-up and water in the cell and within 300 m, and forest
+  edge density (PLAND and ED of FRAGSTATS). The ESA notice is added to the flight package and the web page.
 - Weather inputs from the model fields, opt-in: `cloud_low`, `cloud_mid`, `cloud_high`, `clear_sky_index`
   (Haurwitz 1945), `cape_log` and `lapse_rate_kkm` (docs/model.md 4.3); `fetch-weather` and the forecasts
   ask for the cloud layers and the global radiation, and keep the raw answers (`--payload-cache`).

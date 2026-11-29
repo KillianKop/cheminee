@@ -108,4 +108,5 @@ With the default options this command reproduces vautour's sample byte for byte 
 
 `meta.attribution` holds the notices that any app displaying the package **must** show to its users: the
 Copernicus DEM notice by default (or the one given with `--dem-attribution`), and the Open-Meteo notice when a
-forecast was used (`--forecast` or `--forecast-json`).
+forecast was used (`--forecast` or `--forecast-json`), and the ESA WorldCover notice when the land cover was
+loaded (`--landcover`).

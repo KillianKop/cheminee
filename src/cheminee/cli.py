@@ -32,6 +32,7 @@ def _add_flight_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("dem", help="ESRI ASCII grid (.asc), WGS84 lon/lat")
     sp.add_argument("--model", help="ThermalNet checkpoint; without it the heuristic lift model is used")
     sp.add_argument("--takeoff", nargs=2, type=float, metavar=("LON", "LAT"))
+    _add_landcover_arg(sp)
     sp.add_argument(
         "--goal",
         nargs=2,
@@ -163,11 +164,30 @@ def build_weather_points(args, terrain, takeoff_xy) -> tuple:
     return tuple(points)
 
 
-def _flight_setup(args):
-    """Common wiring (composition root): terrain, params, lift factory, takeoff, goal."""
+def _load_terrain(args):
+    """The DEM, with its land cover when `--landcover DIR` is given (ESA WorldCover tiles)."""
     from .domain import Terrain
 
     terrain = Terrain.from_asc(args.dem)
+    if getattr(args, "landcover", None):
+        from .landcover import load_landcover
+
+        terrain.landcover = load_landcover(terrain, args.landcover)
+    return terrain
+
+
+def _add_landcover_arg(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument(
+        "--landcover",
+        help="directory of the ESA WorldCover 2021 tiles over the DEM (data/landcover): needed by networks with "
+        "land cover features",
+    )
+
+
+def _flight_setup(args):
+    """Common wiring (composition root): terrain, params, lift factory, takeoff, goal."""
+
+    terrain = _load_terrain(args)
     day = dt.date.fromisoformat(args.date).timetuple().tm_yday if args.date else args.day
     to_xy = lambda lonlat: tuple(float(v) for v in terrain.lonlat_to_xy(*lonlat))  # noqa: E731
     takeoff = to_xy(args.takeoff) if args.takeoff else None
@@ -391,10 +411,24 @@ def cmd_fetch_weather(args) -> None:
     print(f"[fetch-weather] {done} weather files written for {len(paths)} flights, {requests} Open-Meteo requests")
 
 
+def package_attribution(terrain, dem_notice: str | None, forecast: bool) -> list[str]:
+    """Notices the data licences require in a flight package: the DEM, the land cover when it was loaded (CC BY
+    4.0: it shaped the lift), the forecast when one was used."""
+    from .export.flight_package import COPERNICUS_DEM_NOTICE, OPEN_METEO_NOTICE
+
+    notices = [dem_notice or COPERNICUS_DEM_NOTICE]
+    if terrain.landcover is not None:
+        from .landcover import NOTICE as WORLDCOVER_NOTICE
+
+        notices.append(WORLDCOVER_NOTICE)
+    if forecast:
+        notices.append(OPEN_METEO_NOTICE)
+    return notices
+
+
 def cmd_export(args) -> None:
     """Compute flights and write the flight package read by the vautour app."""
     from .export import build_flight_package, candidate_routes, write_flight_package
-    from .export.flight_package import COPERNICUS_DEM_NOTICE, OPEN_METEO_NOTICE
     from .planning import Planner, default_takeoff
 
     terrain, params, factory, takeoff, _ = _flight_setup(args)
@@ -403,9 +437,7 @@ def cmd_export(args) -> None:
     routes = candidate_routes(planner, args.triangles, args.free)
     if not routes:
         raise SystemExit("No flight found with this weather: nothing to export")
-    attribution = [args.dem_attribution or COPERNICUS_DEM_NOTICE]
-    if args.forecast or args.forecast_json:
-        attribution.append(OPEN_METEO_NOTICE)
+    attribution = package_attribution(terrain, args.dem_attribution, bool(args.forecast or args.forecast_json))
     date = dt.date.fromisoformat(args.date) if args.date else None
     package = build_flight_package(terrain, params, planner, routes, attribution, date, with_graph=not args.no_graph)
     write_flight_package(package, args.out)
@@ -413,10 +445,9 @@ def cmd_export(args) -> None:
 
 def cmd_serve(args) -> None:
     """Local web interface: 3D map, takeoff by click, weather, flights."""
-    from .domain import Terrain
     from .web import WebApp, serve
 
-    terrain = Terrain.from_asc(args.dem)
+    terrain = _load_terrain(args)
     fetch_payload = None
     if not args.no_forecast:
         from .weather import openmeteo
@@ -435,7 +466,6 @@ def cmd_synth(args) -> None:
 
 def evaluate_setup(args):
     """(terrain, IGC paths, models, EvalConfig, validation flights) of `cheminee evaluate` (add-ons reuse it)."""
-    from .domain import Terrain
     from .igc import find_igc
     from .lift import HeuristicLift
     from .training.evaluate import EvalConfig
@@ -479,7 +509,7 @@ def evaluate_setup(args):
         thermals_per_flight=args.thermals_per_flight,
         glides_per_flight=args.glides_per_flight,
     )
-    return Terrain.from_asc(args.dem), paths, models, cfg, validation
+    return _load_terrain(args), paths, models, cfg, validation
 
 
 def cmd_evaluate(args) -> None:
@@ -494,6 +524,7 @@ def cmd_evaluate(args) -> None:
 
 def add_evaluate_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("dem", help="the DEM the networks were trained on")
+    _add_landcover_arg(sp)
     sp.add_argument("igc_dir", help="the IGC directory they were trained on (same flights, same split)")
     sp.add_argument("--model", action="append", help="ThermalNet checkpoint to compare (repeat for several)")
     sp.add_argument("--max-flights", type=int, help="evaluate only the first N validation flights (quicker)")
@@ -565,7 +596,6 @@ def _dataset_config(args):
 
 def cmd_day_cv(args) -> None:
     """Cross-validation by day of networks: trained without the flights of some days, scored on them."""
-    from .domain import Terrain
     from .igc import find_igc
     from .lift import features as ft
     from .training import TrainConfig
@@ -589,7 +619,7 @@ def cmd_day_cv(args) -> None:
         radius_m=args.radius_m, thermals_per_flight=args.thermals_per_flight, glides_per_flight=args.glides_per_flight
     )
     result = day_cv(
-        Terrain.from_asc(args.dem), paths, variants, _dataset_config(args),
+        _load_terrain(args), paths, variants, _dataset_config(args),
         TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed), eval_cfg,
         DayCVConfig(n_folds=args.folds, seed=args.seed), args.out_dir, args.workers, args.cache_dir,
     )  # fmt: skip
@@ -598,7 +628,6 @@ def cmd_day_cv(args) -> None:
 
 def cmd_spatial_cv(args) -> None:
     """Spatial cross-validation of networks: trained without whole areas of the map, scored on them."""
-    from .domain import Terrain
     from .igc import find_igc
     from .training import TrainConfig
     from .training.evaluate import EvalConfig
@@ -618,7 +647,7 @@ def cmd_spatial_cv(args) -> None:
         block_m=args.block_km * 1000, n_folds=args.folds, buffer_m=args.buffer_km * 1000, seed=args.seed
     )
     result = spatial_cv(
-        Terrain.from_asc(args.dem), paths, variants, _dataset_config(args),
+        _load_terrain(args), paths, variants, _dataset_config(args),
         TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed), eval_cfg, cfg, args.out_dir, args.workers,
         args.cache_dir,
     )  # fmt: skip
@@ -628,7 +657,6 @@ def cmd_spatial_cv(args) -> None:
 def cmd_train(args) -> None:
     from dataclasses import asdict
 
-    from .domain import Terrain
     from .igc import find_igc
     from .training import TrainConfig, build_dataset, train
     from .training.dataset import flights_fingerprint
@@ -638,7 +666,7 @@ def cmd_train(args) -> None:
     if not paths:
         raise SystemExit(f"No IGC file found in {args.igc_dir}")
     data_cfg = _dataset_config(args)
-    dataset = build_dataset(Terrain.from_asc(args.dem), paths, data_cfg)
+    dataset = build_dataset(_load_terrain(args), paths, data_cfg)
     cfg = TrainConfig(epochs=args.epochs, lr=args.lr, seed=args.seed)
     validation = dict(  # lets `evaluate` read the validation flights only (indices and a fingerprint, no names)
         flights=sorted(int(k) for k in validation_flights(dataset.group, cfg.val_fraction, cfg.seed)),
@@ -653,6 +681,7 @@ def cmd_train(args) -> None:
 
 def _add_dataset_args(sp: argparse.ArgumentParser) -> None:
     """Options of the training samples, shared by `train` and `spatial-cv`."""
+    _add_landcover_arg(sp)
     sp.add_argument(
         "--background",
         choices=("map", "near-track"),
@@ -733,6 +762,7 @@ def main(argv=None) -> None:
     sp.add_argument("--port", type=int, default=8765, help="port on 127.0.0.1")
     sp.add_argument("--open", action="store_true", help="open the page in the default browser")
     sp.add_argument("--no-forecast", action="store_true", help="disable Open-Meteo forecasts (no network at all)")
+    _add_landcover_arg(sp)
     sp.set_defaults(func=cmd_serve)
 
     sp = sub.add_parser("synth-igc", help="generate synthetic IGC files (pipeline testing)")

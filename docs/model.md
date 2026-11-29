@@ -177,6 +177,23 @@ is measured on held-out flights (section 4.5).
 | `insolation_since_sunrise_h` | $\int_{sunrise}^{t} \max(\mathbf{n}\cdot\mathbf{s}, 0)\,\mathbb{1}_{lit}\,d\tau$ (h), steps of 15 min | geometric part of Kumar, Skidmore & Knowles (1997) | the ground stores the heat received since the morning |
 | `wind_shelter_rad` | $S_x$ = horizon angle in the direction the synoptic wind comes from (0 below 0.5 m/s) | Winstral, Elder & Davis (2002) | lee of a ridge: sheltered, often turbulent air |
 
+#### Land cover (`--landcover`, ESA WorldCover 2021)
+
+The 10 m classes of ESA WorldCover 2021 (Zanaga et al. 2022) are resampled onto the DEM cells by area: each
+cell gets the share of its area covered by each group of classes (`landcover/worldcover.py`; the GeoTIFF
+blocks over the DEM are decoded with zlib). Groups: forest (tree cover), open (shrubland, grassland, moss and
+lichen), bare (bare or sparse vegetation: rock, scree), crop, built, water (water bodies, wetland), snow.
+
+| Feature | Definition | Reference | Why it may matter for thermals |
+|---|---|---|---|
+| `lc_forest_cell`, `lc_bare_cell` | share of the cell covered by forest, by bare ground | proportion of a class, PLAND (McGarigal & Marks 1995) | rock and dry grass heat faster than forest (lower heat capacity and evaporation) |
+| `lc_forest_300m`, `lc_open_300m`, `lc_bare_300m`, `lc_crop_300m`, `lc_built_300m`, `lc_water_300m` | the same shares, mean over a disc of 300 m | PLAND within a moving window | the source area of a thermal is larger than a cell |
+| `lc_forest_edge_300m` | length of the boundaries between forest and other classes per hectare, mean over a 300 m disc, in hm/ha | edge density ED (McGarigal & Marks 1995) | contrasts of surface heating at forest edges |
+
+Each boundary between two 10 m pixels of which one is forest gives 10 m of edge, half to each pixel; pixels
+without data are left out. `tests/test_landcover.py` checks the shares on a known boundary and that the total
+edge length is the length of the boundary.
+
 #### Weather of the day from the model fields
 
 Read from the hourly fields of the forecast model (Open-Meteo; native AROME fields), at the nearest weather
@@ -293,12 +310,15 @@ to fly by.
   terrain-based parameters. *Journal of Hydrometeorology* 3(5), 524-538.
 - Haurwitz, B. (1945). Insolation in relation to cloudiness and cloud density. *Journal of Meteorology* 2,
   154-166.
+- McGarigal, K. & Marks, B. J. (1995). FRAGSTATS: spatial pattern analysis program for quantifying landscape
+  structure. USDA Forest Service, General Technical Report PNW-GTR-351.
 - Moncrieff, M. W. & Miller, M. J. (1976). The dynamics and simulation of tropical cumulonimbus and squall lines.
   *Quarterly Journal of the Royal Meteorological Society* 102, 373-394.
 - Reno, M. J., Hansen, C. W. & Stein, J. S. (2012). Global horizontal irradiance clear sky models: implementation
   and analysis. Sandia National Laboratories, SAND2012-2389.
 - Zakšek, K., Oštir, K. & Kokalj, Ž. (2011). Sky-view factor as a relief visualization technique.
   *Remote Sensing* 3(2), 398-415.
+- Zanaga, D. et al. (2022). ESA WorldCover 10 m 2021 v200. Zenodo, doi:10.5281/zenodo.7254221.
 - Zevenbergen, L. W. & Thorne, C. R. (1987). Quantitative analysis of land surface topography. *Earth Surface
   Processes and Landforms* 12(1), 47-56.
 

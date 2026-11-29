@@ -54,7 +54,10 @@ def crop(terrain: Terrain, x0: float, y0: float, x1: float, y1: float) -> Terrai
     r0, c0 = max(r0, 0), max(c0, 0)
     r1, c1 = min(r1, terrain.ny), min(c1, terrain.nx)
     cs = terrain.cell_deg
-    return Terrain(terrain.z[r0:r1, c0:c1].copy(), terrain.lon0 + c0 * cs, terrain.lat0 + (terrain.ny - r1) * cs, cs)
+    lc = None if terrain.landcover is None else {k: v[r0:r1, c0:c1].copy() for k, v in terrain.landcover.items()}
+    return Terrain(
+        terrain.z[r0:r1, c0:c1].copy(), terrain.lon0 + c0 * cs, terrain.lat0 + (terrain.ny - r1) * cs, cs, lc
+    )
 
 
 def _disc(win: Terrain, x: float, y: float, radius_m: float):
@@ -155,7 +158,7 @@ def _flight_task(terrain: Terrain, track, fs, cfg: EvalConfig, flight: int) -> d
     tiles = []
     for idx, box in _tile_boxes(terrain, fs, cfg, keep):
         win = crop(terrain, *box)
-        tiles.append(dict(z=win.z, lon0=win.lon0, lat0=win.lat0, cs=win.cell_deg, idx=idx))
+        tiles.append(dict(z=win.z, lon0=win.lon0, lat0=win.lat0, cs=win.cell_deg, idx=idx, lc=win.landcover))
     weathers = [q.weather for q in fs.points] if len(fs.points) > 1 else [fs.weather]
     return dict(
         day=track.day_of_year, tiles=tiles, near=near, bins=bins, first=first, lon=lon, lat=lat,
@@ -170,7 +173,7 @@ def _score_flight(task: dict, models: dict, radius_m: float) -> tuple[dict, dict
     ranks = {name: [] for name in models}
     n_fields = 0
     for tile in task["tiles"]:
-        win = Terrain(tile["z"], tile["lon0"], tile["lat0"], tile["cs"])
+        win = Terrain(tile["z"], tile["lon0"], tile["lat0"], tile["cs"], tile.get("lc"))
         idx = tile["idx"]
         wx, wy = win.lonlat_to_xy(task["lon"][idx], task["lat"][idx])
         for q in np.unique(task["near"][idx]):
@@ -320,6 +323,9 @@ def _share_static(terrain: Terrain, models: dict, cache_dir: str) -> bool:
     layers = ft.static_layers(names)
     digest = hashlib.sha256()
     digest.update(np.ascontiguousarray(terrain.z).tobytes())
+    for name, layer in sorted((terrain.landcover or {}).items()):  # the land cover is an input too
+        digest.update(name.encode())
+        digest.update(np.ascontiguousarray(layer).tobytes())
     digest.update(repr((terrain.lon0, terrain.lat0, terrain.cell_deg, layers)).encode())
     path = os.path.join(cache_dir, f"terrain_layers_{digest.hexdigest()[:16]}.npy")
     if not os.path.exists(path):

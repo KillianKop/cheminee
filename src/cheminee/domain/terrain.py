@@ -16,8 +16,10 @@ class Terrain:
     The elevation array `z` has row 0 at the NORTH edge (raster convention).
     """
 
-    def __init__(self, z: np.ndarray, lon0: float, lat0: float, cellsize_deg: float):
+    def __init__(self, z: np.ndarray, lon0: float, lat0: float, cellsize_deg: float, landcover: dict | None = None):
         self.z = z.astype(np.float32)
+        # optional land cover layers on the same grid (landcover.load_landcover): name -> (ny, nx) array
+        self.landcover = landcover
         self.ny, self.nx = z.shape
         self.lon0, self.lat0, self.cell_deg = lon0, lat0, cellsize_deg
         self.lat_mid = lat0 + 0.5 * self.ny * cellsize_deg
@@ -104,15 +106,20 @@ class Terrain:
         Positive on ridges and spurs, negative in valleys; the radius sets the scale of the landform."""
         key = ("disc", radius_m)
         if key not in self._tpi:
-            from scipy.signal import fftconvolve
-
-            ry, rx = int(radius_m / self.dy), int(radius_m / self.dx)
-            yy, xx = np.mgrid[-ry : ry + 1, -rx : rx + 1]
-            disc = ((yy * self.dy) ** 2 + (xx * self.dx) ** 2 <= radius_m**2).astype(np.float32)
-            total = fftconvolve(self.z.astype(np.float64), disc, mode="same")
-            count = fftconvolve(np.ones(self.z.shape), disc, mode="same")
-            self._tpi[key] = (self.z - total / np.maximum(count, 1.0)).astype(np.float32)
+            self._tpi[key] = (self.z - self.disc_mean(self.z, radius_m)).astype(np.float32)
         return self._tpi[key]
+
+    def disc_mean(self, grid: np.ndarray, radius_m: float) -> np.ndarray:
+        """Mean of a (ny, nx) grid over the cells within radius_m of each cell (a disc in metres); cells beyond
+        the DEM edge are left out of the mean."""
+        from scipy.signal import fftconvolve
+
+        ry, rx = int(radius_m / self.dy), int(radius_m / self.dx)
+        yy, xx = np.mgrid[-ry : ry + 1, -rx : rx + 1]
+        disc = ((yy * self.dy) ** 2 + (xx * self.dx) ** 2 <= radius_m**2).astype(np.float32)
+        total = fftconvolve(np.asarray(grid, dtype=np.float64), disc, mode="same")
+        count = fftconvolve(np.ones(self.z.shape), disc, mode="same")
+        return total / np.maximum(count, 1.0)
 
     def curvatures(self, smooth_m: float = 90.0) -> tuple[np.ndarray, np.ndarray]:
         """(profile, plan) curvature in 1/m, positive where the ground is convex (spurs, slope breaks, ridges).

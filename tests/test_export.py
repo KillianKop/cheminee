@@ -116,3 +116,16 @@ def test_ceiling_of_every_node_with_weather_points(terrain):
     given = [s for s in slots if "ceilings_m" in s]  # absent when every node has the same ceiling (morning)
     assert len(given) >= len(slots) // 2
     assert all(len(s["ceilings_m"]) == len(package["nodes"]) and s["ceiling_m"] == s["ceilings_m"][0] for s in given)
+
+
+def test_attribution_notices(terrain):
+    """The DEM notice always; the ESA WorldCover notice when the land cover was loaded; Open-Meteo with a forecast."""
+    from cheminee.cli import package_attribution
+    from cheminee.domain import Terrain
+    from cheminee.export.flight_package import COPERNICUS_DEM_NOTICE, OPEN_METEO_NOTICE
+    from cheminee.landcover import NOTICE
+
+    bare = Terrain(terrain.z, terrain.lon0, terrain.lat0, terrain.cell_deg)
+    assert package_attribution(bare, None, False) == [COPERNICUS_DEM_NOTICE]
+    assert package_attribution(terrain, None, True) == [COPERNICUS_DEM_NOTICE, NOTICE, OPEN_METEO_NOTICE]
+    assert package_attribution(bare, "my DEM", False) == ["my DEM"]

@@ -239,6 +239,7 @@ class WebApp:
     # -- configuration ------------------------------------------------------------------ #
     def config(self) -> dict:
         from ..export.flight_package import COPERNICUS_DEM_NOTICE
+        from ..landcover import NOTICE as WORLDCOVER_NOTICE
         from .tiles import DEM_MAX_ZOOM
 
         t, s, p = self.t, self.stride, self.base_params
@@ -260,7 +261,7 @@ class WebApp:
                 bounds=dict(lon_min=lon_min, lat_min=lat_min, lon_max=lon_max, lat_max=lat_max),
                 center=dict(lon=float(t.lon_mid), lat=float(t.lat_mid)),
                 tiles=dict(url="/tiles/dem/{z}/{x}/{y}.png", encoding="mapbox", max_zoom=DEM_MAX_ZOOM),
-                attribution=COPERNICUS_DEM_NOTICE,
+                attribution=COPERNICUS_DEM_NOTICE + (f" · {WORLDCOVER_NOTICE}" if t.landcover is not None else ""),
             ),
             lift_grid=dict(
                 stride=s,

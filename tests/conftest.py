@@ -17,7 +17,20 @@ def terrain() -> Terrain:
         + 900.0 * np.exp(-(((j - 170) / 30.0) ** 2 + ((i - 120) / 90.0) ** 2))
         + 60.0 * np.sin(i / 9.0) * np.cos(j / 11.0)
     )
-    return Terrain(z, lon0=6.2, lat0=44.0, cellsize_deg=1.0 / 3600.0)
+    return Terrain(z, lon0=6.2, lat0=44.0, cellsize_deg=1.0 / 3600.0, landcover=synthetic_landcover(z))
+
+
+def synthetic_landcover(z: np.ndarray) -> dict:
+    """Land cover layers shaped like `landcover.load_landcover`: forest below 1100 m, low vegetation up to
+    1500 m, bare rock above, with smooth transitions (shares sum to 1); forest edge where forest is mixed."""
+    forest = np.clip((1200.0 - z) / 200.0, 0, 1)
+    bare = np.clip((z - 1400.0) / 200.0, 0, 1)
+    open_ = 1.0 - forest - bare
+    zero = np.zeros_like(z, dtype=np.float32)
+    layers = dict(forest=forest, open=open_, bare=bare, crop=zero, built=zero, water=zero, snow=zero)
+    layers = {k: np.asarray(v, dtype=np.float32) for k, v in layers.items()}
+    layers["forest_edge_m_per_ha"] = (400.0 * forest * (1.0 - forest)).astype(np.float32)
+    return layers
 
 
 @pytest.fixture
